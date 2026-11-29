@@ -37,6 +37,22 @@ const MAX_TOOL_NUMBER = 99;
 const DRAWBAR_OFFSET_MM = 1;
 const DRAWBAR_FEEDRATE_MMPM = 300;
 
+// Cup rack: rapid down to this height above the slot, then feed the rest
+// at the Cup Approach Speed setting, so the holder isn't slammed into the
+// cup at rapid. Fixed for now.
+const CUP_SLOW_ZONE_MM = 5;
+const cupSlowZ = (z) => Math.round((z + CUP_SLOW_ZONE_MM) * 1000) / 1000;
+const cupFeed = (settings) => (settings.cupApproachSpeed > 0 ? settings.cupApproachSpeed : 500);
+
+// How far above the holder a pickup clamps before feeding down onto it.
+// The Sienci spindle clamps at Load Z, the way its own TC.macro does: 1 mm
+// higher the collet misses the pull stud, the tool sensor reads empty, and
+// the holder comes up half-held (reported on a Sienci kit at the Sienci
+// setup's Load Z).
+function clampOffsetMm(settings) {
+  return settings.atcProfile === 'sienci' ? 0 : DRAWBAR_OFFSET_MM;
+}
+
 // Taper blow / cone clean. On the Sienci kit the taper-blow port is teed off
 // the drawbar valve, so air blasts out through the collet the whole time the
 // drawbar is open. Sienci's TC.macro works with that in three ways, and with
@@ -179,6 +195,13 @@ const sanitizeCoords3D = (coords = {}) => ({
   z: toFiniteNumber(coords.z)
 });
 
+const sanitizeMachineLimits = (raw) => {
+  if (!raw || typeof raw !== 'object') return null;
+  const v = ['minX', 'maxX', 'minY', 'maxY'].map((k) => Number(raw[k]));
+  if (!v.every(Number.isFinite) || !(v[0] < v[1]) || !(v[2] < v[3])) return null;
+  return { minX: v[0], maxX: v[1], minY: v[2], maxY: v[3] };
+};
+
 const sanitizeAuxOutput = (value) => {
   if (value === 'M7' || value === 'M8') return value;
   if (OUTPUT_PROVIDERS.some((p) => p.match(value) && typeof value === 'string')) return value;
@@ -261,6 +284,8 @@ const buildInitialConfig = (raw = {}) => {
     // safety margin around the rack than the routing itself needs.
     keepoutPadding: toFiniteNumber(raw.keepoutPadding, 60),
     rackHolding: raw.rackHolding === 'Cup' ? 'Cup' : 'Fork',
+    // Cup only: feed for the last CUP_SLOW_ZONE_MM down to the slot.
+    cupApproachSpeed: toFiniteNumber(raw.cupApproachSpeed, 500),
 
     showMacroCommand: raw.showMacroCommand ?? false,
     tlsMode: sanitizeTlsMode(raw.tlsMode, raw.performTlsOnToolChange),
@@ -337,12 +362,37 @@ const buildInitialConfig = (raw = {}) => {
     // Spindle stopped this long before the pump switches off (the choices the
     // Advanced tab offers; 30 s is for testing).
     waterPumpIdleSec: [30, 300, 600, 900, 1200].includes(Number(raw.waterPumpIdleSec)) ? Number(raw.waterPumpIdleSec) : 600,
+    // The machine's travel in machine coordinates, saved by the settings page
+    // (from $130/$131 and the home corner). Routing never picks a way around
+    // the rack that lies outside it. null = unknown: routing as before.
+    machineLimits: sanitizeMachineLimits(raw.machineLimits),
+    // Output that opens a rack slider or cover (-1 = none; on = open). Never
+    // the clamp or pump output. See rackCover.
+    rackCoverOutput: (() => {
+      const v = sanitizeAuxOutput(raw.rackCoverOutput);
+      const taken = [String(sanitizeAuxOutput(raw.clampAuxOutput)), String(raw.waterPumpOutput ?? '')];
+      return taken.includes(String(v)) ? -1 : v;
+    })(),
+    // 'rack': open only while the spindle is at the rack. 'change': open for
+    // the whole tool change. Either way it stays closed when the change
+    // never goes to the rack.
+    rackCoverMode: raw.rackCoverMode === 'change' ? 'change' : 'rack',
+    // The probe holder sits on the sliding rack (or under the cover) too, so
+    // a probe pickup or put-down opens it. Off: the holder is elsewhere.
+    rackCoverForProbe: !!raw.rackCoverForProbe,
+    // How long the slider takes to move; the spindle waits this long.
+    rackCoverSec: [0.5, 1, 1.5, 2, 3, 5, 8, 10].includes(Number(raw.rackCoverSec)) ? Number(raw.rackCoverSec) : 2,
 
     dialogBehavior: {
       countdownSec: toFiniteNumber(raw.dialogBehavior?.countdownSec, 5),
       chainSteps: !!raw.dialogBehavior?.chainSteps
     }
   };
+  // The moving tool rack (this fork) and upstream's Rack Slider / Cover drive
+  // the same rack, so only one may: with the moving rack on, the slider's
+  // output is ignored. The settings page refuses to save both; this covers a
+  // config that has both anyway.
+  if (rackActive(config)) config.rackCoverOutput = -1;
   // The tool sensor watch runs on a timer, outside any call that hands it
   // the settings.
   _watchSettings = config;
@@ -593,6 +643,54 @@ function waterPumpSetup(settings) {
 
 const NO_OUTPUT = { on: '', off: '', setup: '', device: null, isRelease: () => false };
 
+// A rack that slides out of the way, or sits under a cover: one output opens
+// it (on) and closes it (off). Each switch waits for the moves queued before
+// it (G4 P0), then for the slider to finish, so the spindle never heads into
+// a rack that is still moving. Only on/off of the output is used: the setup
+// of a Wireless I/O output would give it the drawbar's role.
+function rackCover(settings) {
+  const out = outputFor(settings.rackCoverOutput);
+  if (!out.on || !out.off) return { open: '', close: '', device: null };
+  const synced = (cmd) => (cmd.startsWith('G4 P0') ? cmd : `G4 P0\n${cmd}`);
+  const wait = `G4 P${settings.rackCoverSec}`;
+  return {
+    open: `(Open the rack)\n${synced(out.on)}\n${wait}`,
+    close: `(Close the rack)\n${synced(out.off)}\n${wait}`,
+    // Closing behind a spindle that is already clear and moving away: no
+    // reason to stand still while the rack travels.
+    closeBehind: `(Close the rack)\n${synced(out.off)}`,
+    device: out.device,
+  };
+}
+
+// Put the rack's close into an exit from a rack slot, right after the move
+// that takes the spindle out of the rack's keepout box, so the rack is not
+// left open for the trip that follows (to the tool setter, the manual
+// station, the probe holder or back to the work). An exit whose moves can't
+// be read as leaving the box gets the close at its end.
+function closeOnceClear(exit, fromXY, close, settings) {
+  const zone = computeKeepoutZone(settings);
+  const EPS = 0.0005;
+  const inside = (p) => p.x > zone.minX + EPS && p.x < zone.maxX - EPS
+    && p.y > zone.minY + EPS && p.y < zone.maxY - EPS;
+  const pos = { x: fromXY.x, y: fromXY.y };
+  const lines = String(exit).split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim().startsWith('(') || !/G0*53(?![0-9])/i.test(line)) continue;
+    const x = /X(-?\d*\.?\d+)/i.exec(line);
+    const y = /Y(-?\d*\.?\d+)/i.exec(line);
+    if (!x && !y) continue;
+    if (x) pos.x = Number(x[1]);
+    if (y) pos.y = Number(y[1]);
+    if (!inside(pos)) {
+      lines.splice(i + 1, 0, `    ${close}`);
+      return lines.join('\n');
+    }
+  }
+  return `${exit}\n    ${close}`;
+}
+
 function outputFor(value) {
   const provider = OUTPUT_PROVIDERS.find((p) => p.match(value));
   return provider ? provider.create(value) : NO_OUTPUT;
@@ -608,6 +706,7 @@ function auxOnOff(auxOutput) {
 // a sequence whose release and clamp would go nowhere.
 function requireOutputDevice(commands, settings) {
   const device = outputFor(settings.clampAuxOutput).device
+    || rackCover(settings).device
     || inputFor(settings.drawbarInput).device
     || inputFor(settings.toolSensorInput).device;
   if (!device) return;
@@ -757,15 +856,10 @@ function createToolLengthSetRoutine(settings, toolOffsets = { x: 0, y: 0, z: 0 }
 // sits inside the padded perp band; single direct move if outside.
 function approachWithoutOrigin(tlsTarget, settings) {
   const orientationY = settings.orientation === 'Y';
-  const pad = settings.keepoutPadding ?? settings.slideDistance ?? 0;
-  const slot1Perp = orientationY ? settings.slot1.x : settings.slot1.y;
-  const slot1Par  = orientationY ? settings.slot1.y : settings.slot1.x;
-  const slotNPar  = slotParFor(settings.slots, settings);
-  const parMin = Math.min(slot1Par, slotNPar) - pad;
-  const parMax = Math.max(slot1Par, slotNPar) + pad;
+  const { perpMin, perpMax, parMin, parMax } = rackBox(settings);
   const tlsPerp = orientationY ? tlsTarget.x : tlsTarget.y;
   const tlsPar  = orientationY ? tlsTarget.y : tlsTarget.x;
-  const tlsInsidePerpRange = tlsPerp > slot1Perp - pad && tlsPerp < slot1Perp + pad;
+  const tlsInsidePerpRange = tlsPerp > perpMin && tlsPerp < perpMax;
   if (!tlsInsidePerpRange) return [tlsTarget];
   const entryPerp = pickEntryEdge(settings, undefined);
   const clampedPar = Math.max(parMin, Math.min(parMax, tlsPar));
@@ -964,6 +1058,39 @@ function calculateSlotPosition(settings, slotNum) {
 // edge of the outer keepout rectangle before descending into the box
 // to the slot approach point.
 
+// The rack's padded keepout box in perp/par terms — the one box every
+// route avoids. Linear: around the slot1..slotN line. Custom: around all
+// the custom slot coordinates (Slot 1 X/Y and Slot Distance are hidden
+// and left at their defaults in that mode, so using them put a phantom
+// box at machine 0,0 and sent detours outside travel, ALARM:2). Matches
+// computeKeepoutFromSettings in config.html.
+function rackBox(settings) {
+  const orientationY = settings.orientation === 'Y';
+  const pad = settings.keepoutPadding ?? settings.slideDistance ?? 0;
+  let perpLo, perpHi, parLo, parHi;
+  const custom = settings.layoutMode === 'custom'
+    ? [...sanitizeSlotCoords(settings.slotCoords, settings.slots).values()]
+    : [];
+  if (custom.length > 0) {
+    const perps = custom.map((c) => (orientationY ? c.x : c.y));
+    const pars  = custom.map((c) => (orientationY ? c.y : c.x));
+    perpLo = Math.min(...perps); perpHi = Math.max(...perps);
+    parLo  = Math.min(...pars);  parHi  = Math.max(...pars);
+  } else {
+    const slot1Perp = orientationY ? settings.slot1.x : settings.slot1.y;
+    const slot1Par  = orientationY ? settings.slot1.y : settings.slot1.x;
+    const slotNPar  = slotParFor(settings.slots, settings);
+    perpLo = perpHi = slot1Perp;
+    parLo = Math.min(slot1Par, slotNPar); parHi = Math.max(slot1Par, slotNPar);
+  }
+  const r3 = (v) => Math.round(v * 1000) / 1000;
+  return {
+    perpMin: r3(perpLo - pad), perpMax: r3(perpHi + pad),
+    parMin:  r3(parLo - pad),  parMax:  r3(parHi + pad),
+    perpCenter: r3((perpLo + perpHi) / 2),
+  };
+}
+
 // Slot par coord for slot N (1-indexed). Par is the axis slots stack
 // along (Y for orientation='Y', X for orientation='X').
 function slotParFor(slotNumber, settings) {
@@ -985,15 +1112,8 @@ function slotEngagedXY(slotNumber, settings) {
 // on all four sides around the slot1..slotN axis, matching the rectangle
 // the visualizer draws.
 function computeKeepoutZone(settings) {
-  const pad = settings.keepoutPadding ?? settings.slideDistance ?? 0;
   const orientationY = settings.orientation === 'Y';
-  const slot1Perp = orientationY ? settings.slot1.x : settings.slot1.y;
-  const slot1Par  = orientationY ? settings.slot1.y : settings.slot1.x;
-  const slotNPar  = slotParFor(settings.slots, settings);
-  const parMin = Math.min(slot1Par, slotNPar) - pad;
-  const parMax = Math.max(slot1Par, slotNPar) + pad;
-  const perpMin = slot1Perp - pad;
-  const perpMax = slot1Perp + pad;
+  const { perpMin, perpMax, parMin, parMax } = rackBox(settings);
   return {
     minX: orientationY ? perpMin : parMin,
     maxX: orientationY ? perpMax : parMax,
@@ -1038,12 +1158,8 @@ function segmentIntersectsRect(ax, ay, bx, by, minX, maxX, minY, maxY) {
 // keepout zone, on the side the tool approaches from. `slotEntryPoint`
 // sits on this line; every rack entry / exit lands here first.
 function slidingSidePerp(settings) {
-  const pad = settings.keepoutPadding ?? settings.slideDistance ?? 0;
-  const slideSign = settings.slideDirection === 'Positive' ? 1 : -1;
-  const approachSign = -slideSign;
-  const orientationY = settings.orientation === 'Y';
-  const slot1Perp = orientationY ? settings.slot1.x : settings.slot1.y;
-  return slot1Perp + approachSign * pad;
+  const { perpMin, perpMax } = rackBox(settings);
+  return settings.slideDirection === 'Positive' ? perpMin : perpMax;
 }
 
 // Slot approach perp — inside the keepout box, `slideDistance` from the
@@ -1109,10 +1225,7 @@ function slotApproachPoint(slotNumber, settings) {
 // edge (reported on a 12-slot Sienci rack: ~240 mm of pointless travel).
 function pickEntryEdge(settings, edgeAnchor, freeEdge = false) {
   const orientationY = settings.orientation === 'Y';
-  const pad = settings.keepoutPadding ?? settings.slideDistance ?? 0;
-  const slot1Perp = orientationY ? settings.slot1.x : settings.slot1.y;
-  const perpMin = slot1Perp - pad;
-  const perpMax = slot1Perp + pad;
+  const { perpMin, perpMax } = rackBox(settings);
 
   if (freeEdge || settings.rackHolding === 'Cup') {
     if (edgeAnchor) {
@@ -1120,11 +1233,70 @@ function pickEntryEdge(settings, edgeAnchor, freeEdge = false) {
       if (anchorPerp >= perpMax) return perpMax;
       if (anchorPerp <= perpMin) return perpMin;
     }
-    const slideSign = settings.slideDirection === 'Positive' ? 1 : -1;
-    return slot1Perp + slideSign * pad;
+    // The anchor is in line with the rack, so it says nothing about the
+    // side. A rack mounted closer to the end of travel than its padding has
+    // one edge off the bed; never that one (a cup rack 37 mm from X0 with
+    // 60 mm padding sent the spindle to X-22.5: ALARM:2).
+    const pick = settings.slideDirection === 'Positive' ? perpMax : perpMin;
+    const other = pick === perpMax ? perpMin : perpMax;
+    return !onBed('perp', pick, settings) && onBed('perp', other, settings) ? other : pick;
   }
 
   return slidingSidePerp(settings);
+}
+
+// The machine's travel as it is right now, worked out at every command so a
+// plugin update takes effect without the settings being saved again.
+//
+// The size comes from the controller ($130 / $131, read from ncSender's
+// cache). Which way it runs from machine zero comes from where the machine
+// demonstrably is: the rack, the tool setter and the spindle are all on the
+// bed, so their sign is the bed's sign. An axis whose points are all at zero,
+// or disagree, stays unlimited. Null when the controller's travel can't be
+// read: the limits saved by the settings page are then used, if any.
+function liveMachineLimits(settings, context) {
+  const host = typeof pluginContext !== 'undefined' ? pluginContext : null;
+  if (!host || typeof host.getFirmwareSetting !== 'function') return null;
+  let tx, ty;
+  try {
+    tx = Number(host.getFirmwareSetting('130'));
+    ty = Number(host.getFirmwareSetting('131'));
+  } catch (_) { return null; }
+  if (!(tx > 0) || !(ty > 0)) return null;
+
+  const points = [];
+  if (settings.layoutMode === 'custom') {
+    for (const c of sanitizeSlotCoords(settings.slotCoords, settings.slots).values()) points.push(c);
+  } else if (settings.slot1) {
+    points.push(settings.slot1);
+  }
+  if (settings.toolsetter) points.push(settings.toolsetter);
+  const mpos = context && context.machineState && context.machineState.mpos;
+  if (mpos) points.push(mpos);
+
+  const range = (axis, travel) => {
+    const values = points.map((pt) => Number(pt && pt[axis])).filter(Number.isFinite);
+    const plus = values.some((v) => v > 1);
+    const minus = values.some((v) => v < -1);
+    if (plus === minus) return [-Infinity, Infinity];
+    return plus ? [0, travel] : [-travel, 0];
+  };
+  const [minX, maxX] = range('x', tx);
+  const [minY, maxY] = range('y', ty);
+  return { minX, maxX, minY, maxY };
+}
+
+// Whether a coordinate along the rack's perp or par axis is inside the
+// machine's travel. True when the travel isn't known (settings saved by an
+// older version): routing then behaves as it always did.
+function onBed(axis, value, settings) {
+  const lim = settings.machineLimits;
+  if (!lim) return true;
+  const orientationY = settings.orientation === 'Y';
+  const alongX = (axis === 'perp') === orientationY;
+  const lo = alongX ? lim.minX : lim.minY;
+  const hi = alongX ? lim.maxX : lim.maxY;
+  return value >= lo - 0.001 && value <= hi + 0.001;
 }
 
 // Route from `from` to `to` avoiding the padded keepout box.
@@ -1162,14 +1334,7 @@ function pickEntryEdge(settings, edgeAnchor, freeEdge = false) {
 // this configuration. Add machineTravel-aware handling when needed.
 function routePoint(from, to, settings, options = {}) {
   const orientationY = settings.orientation === 'Y';
-  const pad = settings.keepoutPadding ?? settings.slideDistance ?? 0;
-  const slot1Perp = orientationY ? settings.slot1.x : settings.slot1.y;
-  const slot1Par  = orientationY ? settings.slot1.y : settings.slot1.x;
-  const slotNPar  = slotParFor(settings.slots, settings);
-  const parMin = Math.min(slot1Par, slotNPar) - pad;
-  const parMax = Math.max(slot1Par, slotNPar) + pad;
-  const perpMin = slot1Perp - pad;
-  const perpMax = slot1Perp + pad;
+  const { perpMin, perpMax, parMin, parMax, perpCenter } = rackBox(settings);
   const zone = {
     minX: orientationY ? perpMin : parMin,
     maxX: orientationY ? perpMax : parMax,
@@ -1189,10 +1354,10 @@ function routePoint(from, to, settings, options = {}) {
   // oppositePerp = the OTHER edge of the padded perp band.
   const oppositePerp = entryPerp === perpMax ? perpMin
                      : entryPerp === perpMin ? perpMax
-                     : (2 * slot1Perp - entryPerp);
+                     : (perpMin + perpMax - entryPerp);
   // entryDir: which way "past the entry edge" points. +1 if entryPerp
   // is the +side edge, -1 if -side. Boundary check uses strict inequality.
-  const entryDir = Math.sign(entryPerp - slot1Perp) || 1;
+  const entryDir = Math.sign(entryPerp - perpCenter) || 1;
 
   const getPerp = (p) => orientationY ? p.x : p.y;
   const getPar  = (p) => orientationY ? p.y : p.x;
@@ -1214,7 +1379,11 @@ function routePoint(from, to, settings, options = {}) {
   // harmless when only one does.
   const parViaMin = Math.abs(fromPar - parMin) + Math.abs(toPar - parMin);
   const parViaMax = Math.abs(fromPar - parMax) + Math.abs(toPar - parMax);
-  const sharedCornerPar = parViaMin <= parViaMax ? parMin : parMax;
+  const shortestPar = parViaMin <= parViaMax ? parMin : parMax;
+  const otherPar = shortestPar === parMin ? parMax : parMin;
+  // Same rule as the perp edge: not around an end of the rack that is off the bed.
+  const sharedCornerPar = !onBed('par', shortestPar, settings) && onBed('par', otherPar, settings)
+    ? otherPar : shortestPar;
 
   const pushDedup = (list, point) => {
     const last = list[list.length - 1];
@@ -1263,7 +1432,9 @@ function rackEntrance(targetSlotXY, origin, settings) {
   const parAxis  = orientationY ? 'Y' : 'X';
   const targetPar = parAxis === 'X' ? targetSlotXY.x : targetSlotXY.y;
   const entryPerp = slidingSidePerp(settings);
-  const approachPerp = slotApproachPerp(settings);
+  const slideSign = settings.slideDirection === 'Positive' ? 1 : -1;
+  const targetPerp = perpAxis === 'X' ? targetSlotXY.x : targetSlotXY.y;
+  const approachPerp = targetPerp - slideSign * (settings.slideDistance || 0);
   const entry = perpAxis === 'X'
     ? { x: entryPerp, y: targetPar }
     : { x: targetPar, y: entryPerp };
@@ -1566,7 +1737,7 @@ const SENSOR_RETRIES = 2;
 // `abort` (optional) is what Abort does instead of a bare soft reset:
 // ncSender resumes the M0, runs only these lines, then resets (see the host's
 // GateAbortBlock). Retry skips them.
-function sensorGuard(pin, oNum, waitSec, asserted, msgId, { recover = '', retry = '', abort = '' } = {}) {
+function sensorGuard(pin, oNum, waitSec, asserted, msgId, { recover = '', retry = '', abort = '', finalId = '' } = {}) {
   const abortLines = abort ? abort.trim() : '';
   const prompt = (code, last) => [
     recover,
@@ -1578,7 +1749,7 @@ function sensorGuard(pin, oNum, waitSec, asserted, msgId, { recover = '', retry 
   ].map((l) => l.trim()).filter(Boolean).join('\n      ');
   const blocks = [];
   for (let i = 0; i < SENSOR_RETRIES; i++) blocks.push(prompt(msgId, false));
-  blocks.push(prompt(`${msgId}_FINAL`, true));
+  blocks.push(prompt(finalId || `${msgId}_FINAL`, true));
   return inputFor(pin).chain({ oNum, waitSec, asserted, blocks });
 }
 
@@ -1795,6 +1966,29 @@ function retractToolRack(settings, oNum) {
   `.trim();
 }
 
+// No tool after a pickup from a rack slot. By far the usual cause is an
+// empty slot: the operator forgot to put the tool in. So the spindle first
+// moves up clear of the slot (`clear`), then asks; Retry runs the pickup
+// again (`pickup`: release, back down, clamp) and the sensor is read again.
+// After the last prompt only Abort is left.
+//
+// One setup keeps the plain re-read: a clamp valve on a Wireless I/O output
+// with a WIRED tool sensor. The wired check is an o-word `if`, and ncSender
+// sends a Wireless I/O line even from a branch the controller skips, so the
+// pickup's release would open the drawbar on a tool that was gripped fine.
+function pickupGuard(settings, oNum, toolNumber, { clear, pickup, abort } = {}) {
+  if (!auxInputConfigured(settings.toolSensorInput)) return '';
+  const hostSwitchedClamp = !!outputFor(settings.clampAuxOutput).device;
+  const wiredSensor = !inputFor(settings.toolSensorInput).device;
+  if (hostSwitchedClamp && wiredSensor) return toolGuard(settings, oNum, 'present', { abort });
+  const id = idOf(toolNumber);
+  return sensorGuard(
+    settings.toolSensorInput, oNum, TOOL_SENSE_WAIT_SEC, true,
+    `TOOL_NOT_PICKED_UP_${id}`,
+    { recover: clear, retry: pickup, abort, finalId: `TOOL_NOT_PICKED_UP_FINAL_${id}` }
+  );
+}
+
 // The manual station sits outside the rack, but the straight line to it can
 // cross the rack, with the operator's bit hanging below the spindle on the
 // way in and out. Route it around the keepout like the probe holder.
@@ -1866,7 +2060,8 @@ function buildUnloadTool(settings, currentTool, slotPos, origin = { x: 0, y: 0 }
   if (settings.rackHolding === 'Cup') {
     return `
       ${cupEntrance(slotPos.engaged, origin, settings)}
-      G53 G0 Z${settings.slot1.z}
+      G53 G0 Z${cupSlowZ(settings.slot1.z)}
+      G53 G1 Z${settings.slot1.z} F${cupFeed(settings)}
       G4 P0.5
       ${auxLineFor(settings, 'unclamp')}${drawbarBackoff}
       G4 P0.5
@@ -1986,8 +2181,8 @@ function buildLoadTool(settings, toolNumber, slotPos, tlsRoutine, drawbarAlready
   // descend to slot.z at DRAWBAR_FEEDRATE_MMPM overlapping with the
   // pneumatic pull-up so the holder stays on the cup / fork lip while
   // the drawbar pulls the tang up. Applies to both hold styles.
-  const approachZ   = settings.slot1.z + DRAWBAR_OFFSET_MM;
-  const drawbarSeat = `
+  const approachZ   = settings.slot1.z + clampOffsetMm(settings);
+  const drawbarSeat = approachZ === settings.slot1.z ? '' : `
       G53 G1 Z${settings.slot1.z} F${DRAWBAR_FEEDRATE_MMPM}`;
 
   // Descent onto the holder. Taper blow: the drawbar was closed after the
@@ -2005,14 +2200,53 @@ function buildLoadTool(settings, toolNumber, slotPos, tlsRoutine, drawbarAlready
       G53 G0 Z${approachZ}`;
   const clampSettle = settings.taperBlow ? DEDUST_CLAMP_SETTLE_SEC : 0.5;
 
+  // The pickup once more, for Retry after "no tool picked up" (pickupGuard).
+  // The spindle is clear of the slot at safe Z with the drawbar closed, so it
+  // always releases first, like a load from an empty spindle. No drawbar
+  // checks of its own: the tool sensor is read again right after.
+  const isCup = settings.rackHolding === 'Cup';
+  const againRelease = settings.taperBlow ? `
+      G53 G0 Z${settings.slot1.z + DEDUST_LIFT_MM}
+      G4 P0.1
+      ${auxLineFor(settings, 'unclamp')}
+      G4 P${DEDUST_VENT_SEC}
+      G53 G1 Z${approachZ} F${DEDUST_FEEDRATE_MMPM}` : `
+      G4 P0.5
+      ${auxLineFor(settings, 'unclamp')}
+      G4 P0.5${isCup ? `
+      G53 G0 Z${cupSlowZ(settings.slot1.z)}
+      G53 G1 Z${approachZ} F${cupFeed(settings)}` : `
+      G53 G0 Z${approachZ}`}`;
+  const pickupAgain = `G53 G0 X${slotPos.engaged.x} Y${slotPos.engaged.y}${againRelease}
+      G4 P0.5
+      ${auxLineFor(settings, 'clamp')}${drawbarSeat}
+      G4 P${clampSettle}`;
+  // Up and clear of the slot so a tool can be put in. A fork is left the way
+  // a loaded spindle leaves it, sideways first: if the sensor misread and a
+  // tool IS gripped, lifting straight up would tear it through the fork.
+  const clearOfSlot = isCup
+    ? `G53 G0 Z${settings.zSafe}`
+    : `G53 G1 X${slotPos.approach.x} Y${slotPos.approach.y} F${slideFeedrate(settings)}
+      G53 G0 Z${settings.zSafe}`;
+  const pickedUp = pickupGuard(settings, 212, toolNumber, {
+    clear: clearOfSlot,
+    pickup: pickupAgain,
+    abort: rackAbortExit(settings, slotPos, abortTo, false),
+  });
+
   if (settings.rackHolding === 'Cup') {
+    // Rapid to the slow zone, then feed to the approach height. The taper
+    // blow path already feeds the last DEDUST_LIFT_MM.
+    const cupDescend = settings.taperBlow ? descend : `${releaseFirst}
+      G53 G0 Z${cupSlowZ(settings.slot1.z)}
+      G53 G1 Z${approachZ} F${cupFeed(settings)}`;
     return `
-      ${approachToEngaged}${descend}
+      ${approachToEngaged}${cupDescend}
       G4 P0.5
       ${auxLineFor(settings, 'clamp')}${drawbarSeat}
       G4 P${clampSettle}
       ${drawbarGuard(settings, 211, 'closed', { abort: rackAbortExit(settings, slotPos, abortTo, false) })}
-      ${toolGuard(settings, 212, 'present', { abort: rackAbortExit(settings, slotPos, abortTo, false) })}
+      ${pickedUp}
       G53 G0 Z${settings.zSafe}
       M61 Q${idOf(toolNumber)}
       ${tlsRoutine}
@@ -2026,7 +2260,7 @@ function buildLoadTool(settings, toolNumber, slotPos, tlsRoutine, drawbarAlready
     ${auxLineFor(settings, 'clamp')}${drawbarSeat}
     G4 P${clampSettle}
     ${drawbarGuard(settings, 211, 'closed', { abort: rackAbortExit(settings, slotPos, abortTo, false) })}
-    ${toolGuard(settings, 212, 'present', { abort: rackAbortExit(settings, slotPos, abortTo, false) })}
+    ${pickedUp}
     G53 G1 X${slotPos.approach.x} Y${slotPos.approach.y} F${feed}
     G53 G0 Z${settings.zSafe}
     M61 Q${idOf(toolNumber)}
@@ -2174,8 +2408,8 @@ function buildProbeLoad(settings, entrance, tlsRoutine, drawbarAlreadyReleased) 
       ${auxLineFor(settings, 'unclamp')}
       G4 P0.5
       ${drawbarGuard(settings, 230, 'open')}`;
-  const approachZ   = h.z + DRAWBAR_OFFSET_MM;
-  const drawbarSeat = `
+  const approachZ   = h.z + clampOffsetMm(settings);
+  const drawbarSeat = approachZ === h.z ? '' : `
       G53 G1 Z${h.z} F${DRAWBAR_FEEDRATE_MMPM}`;
   const descend = settings.taperBlow ? `
       G53 G0 Z${h.z + DEDUST_LIFT_MM}
@@ -2356,6 +2590,42 @@ function buildToolChangeProgram(settings, currentTool, toolNumber, toolOffsets =
     && !targetIsManual
     && !options.forceTls
     && typeof refLibTlo === 'number' && Math.abs(refLibTlo) > 0.0001;
+  // Rack slider / cover (see rackCover). It opens only when this change
+  // goes to the rack: never for a hand-fitted tool, and for the probe holder
+  // only when that is on the rack too (rackCoverForProbe). After a probe
+  // pickup the spindle is still over the rack, so that change closes at the
+  // end.
+  //   'change'  open at the start, closed at the end.
+  //   'rack'    open just before the spindle heads for the rack, closed as
+  //             soon as it has left the rack's keepout box for good (see
+  //             closeOnceClear): before the trip to the tool setter, the
+  //             probe holder, the manual station or back to the work.
+  // The switch lines are never put inside an o-word branch: a Wireless I/O
+  // line is sent by ncSender even from the branch the controller skips, which
+  // would close the rack while the spindle is in it. So with branchOnRef the
+  // rack closes at the end.
+  const cover = rackCover(settings);
+  const onRack = (n) => n > 0 && n <= settings.slots && !isProbeTool(settings, n);
+  const probeOnRack = (isProbe) => isProbe && settings.rackCoverForProbe;
+  const sourceSlot_ = onRack(currentTool);
+  const targetSlot_ = onRack(toolNumber);
+  const sourceOnRack = sourceSlot_ || probeOnRack(sourceIsProbe);
+  const targetOnRack = targetSlot_ || probeOnRack(targetIsProbe);
+  const coverUsed = !!cover.open && (sourceOnRack || targetOnRack);
+  const coverAtRackOnly = coverUsed && settings.rackCoverMode !== 'change';
+  // The two mid-change closes hang on a rack SLOT's exit route, which is
+  // what takes the spindle clear of the rack.
+  const closeBeforeTls = coverAtRackOnly && targetSlot_ && chainedFromRackExit && !targetIsProbe && !branchOnRef;
+  const closeBeforeOffRackLoad = coverAtRackOnly && sourceSlot_ && !targetOnRack && toolNumber !== 0;
+  // No measurement and nothing more to load: the exit leaves from a rack slot.
+  const closeInExit = coverAtRackOnly && !closeBeforeTls && !closeBeforeOffRackLoad && !branchOnRef
+    && ((toolNumber === 0 && sourceSlot_) || (targetSlot_ && !shouldProbe && !targetIsProbe));
+  const closeAtEnd = coverUsed && !closeBeforeTls && !closeBeforeOffRackLoad && !closeInExit;
+  const openAtStart = coverUsed && !coverAtRackOnly;
+  const openBeforeUnload = coverAtRackOnly && sourceOnRack;
+  const openBeforeLoad = coverAtRackOnly && !sourceOnRack && targetOnRack;
+  const closeLeaving = (exit, slotXY) => closeOnceClear(exit, slotXY, cover.closeBehind, settings);
+
   const rawTlsRoutine = shouldProbe
     ? createToolLengthSetRoutine(settings, toolOffsets, { skipXYApproach: chainedFromRackExit, originMPos: tlsRouteFrom, mode: branchOnRef ? 'measure' : (keepViaReference ? 'keepRef' : 'normal') }).join('\n')
     : (settings.tlsMode === 'library' && hasStoredTlo
@@ -2363,10 +2633,13 @@ function buildToolChangeProgram(settings, currentTool, toolNumber, toolOffsets =
         : '');
   const tlsX = settings.toolsetter.x + (toolOffsets.x || 0);
   const tlsY = settings.toolsetter.y + (toolOffsets.y || 0);
-  const tlsRoutine = chainedFromRackExit
-    ? `${settings.rackHolding === 'Cup'
+  const exitToTls = chainedFromRackExit
+    ? (settings.rackHolding === 'Cup'
         ? cupExit(targetSlot.engaged, { x: tlsX, y: tlsY }, settings)
-        : rackExitToTLS(targetSlot.engaged, tlsX, tlsY, settings)}\n${rawTlsRoutine}`
+        : rackExitToTLS(targetSlot.engaged, tlsX, tlsY, settings))
+    : '';
+  const tlsRoutine = chainedFromRackExit
+    ? `${closeBeforeTls ? closeLeaving(exitToTls, targetSlot.engaged) : exitToTls}\n${rawTlsRoutine}`
     : rawTlsRoutine;
 
   // Every time we probe (both modes), arm the writeback so the next
@@ -2436,7 +2709,8 @@ function buildToolChangeProgram(settings, currentTool, toolNumber, toolOffsets =
           ? cupExit(sourceSlot.engaged, holder.approach, settings)
           : rackExit(sourceSlot.engaged, holder.approach, settings))
       : probeRoute(fromXY, holder.approach, settings);
-    loadSection = buildProbeLoad(settings, entrance, tlsRoutine, drawbarAlreadyReleased);
+    // Rack tool -> probe: the rack closes as the spindle leaves it.
+    loadSection = buildProbeLoad(settings, closeBeforeOffRackLoad && chainedFromRack ? closeLeaving(entrance, sourceSlot.engaged) : entrance, tlsRoutine, drawbarAlreadyReleased);
   } else {
     // Rack unload → manual load: leave the rack the way a rack exit does.
     const manualEntrance = targetIsManual && chainedFromRack
@@ -2444,7 +2718,10 @@ function buildToolChangeProgram(settings, currentTool, toolNumber, toolOffsets =
           ? cupExit(sourceSlot.engaged, settings.manualTool, settings)
           : rackExit(sourceSlot.engaged, settings.manualTool, settings))
       : undefined;
-    loadSection = buildLoadTool(settings, toolNumber, targetSlot, tlsRoutine, drawbarAlreadyReleased, loadFrom, chainedFromRack, returnTo, manualEntrance);
+    // Rack tool -> hand tool: the rack closes as the spindle leaves it, so
+    // it is shut on the way to the manual station.
+    loadSection = buildLoadTool(settings, toolNumber, targetSlot, tlsRoutine, drawbarAlreadyReleased, loadFrom, chainedFromRack, returnTo,
+      manualEntrance && closeBeforeOffRackLoad ? closeLeaving(manualEntrance, sourceSlot.engaged) : manualEntrance);
   }
 
   // Tx → T0 leaves the drawbar released after the unload (there is no
@@ -2485,6 +2762,10 @@ function buildToolChangeProgram(settings, currentTool, toolNumber, toolOffsets =
     exitSection = isCup
       ? cupExit(targetSlot.engaged, returnTo, settings)
       : rackExitToOrigin(targetSlot.engaged, /* isEmpty */ false, returnTo, settings);
+  }
+
+  if (closeInExit && exitSection) {
+    exitSection = closeLeaving(exitSection, toolNumber === 0 ? sourceSlot.engaged : targetSlot.engaged);
   }
 
   // `returnTo` is operator-chosen, not plugin-computed — the one
@@ -2601,10 +2882,14 @@ function buildToolChangeProgram(settings, currentTool, toolNumber, toolOffsets =
     G53 G0 Z${settings.zSafe}
     ${unexpectedTool}
     ${rackExtend}
+    ${openAtStart ? cover.open : ''}
     ${zeroKeepSection}
+    ${openBeforeUnload ? cover.open : ''}
     ${unloadSection}
     ${emptyGate}
+    ${openBeforeLoad ? cover.open : ''}
     ${swapBody}
+    ${closeAtEnd ? cover.close : ''}
     ${rackRetract}
     G4 P0
     ${sienciKeepout(settings).on}
@@ -3155,6 +3440,70 @@ if (typeof pluginContext !== 'undefined' && pluginContext && typeof pluginContex
   pluginContext.setInterval(() => watchToolSensor(), SENSOR_POLL_MS);
 }
 
+// === What follows from the settings ===
+//
+// ncSender calls onSettingsApplied whenever these settings come into effect:
+// at startup, after an install or update, on enable, after Save, and when the
+// controller connects. Everything published from the settings is published
+// here, so an update takes effect without anyone opening the settings page
+// and pressing Save. (The page still does the same on Save, for an ncSender
+// from before this hook.) All of it is safe to repeat.
+
+// The rack's zone for the app's keepout: the padded box, cut off at the
+// machine's travel so it never covers area outside the bed. Null when there
+// is nothing to publish: no rack, or the travel isn't known yet (the page
+// has always clipped it, so an unclipped box would flip the saved zone back
+// and forth at every start until the controller connects).
+function keepoutZoneToPublish(settings, limits) {
+  if (!limits || !(settings.slots >= 1)) return null;
+  const box = computeKeepoutZone(settings);
+  const zone = {
+    name: 'ATC Zone',
+    minX: Math.max(box.minX, limits.minX),
+    minY: Math.max(box.minY, limits.minY),
+    maxX: Math.min(box.maxX, limits.maxX),
+    maxY: Math.min(box.maxY, limits.maxY),
+  };
+  const real = [zone.minX, zone.minY, zone.maxX, zone.maxY].every(Number.isFinite)
+    && zone.maxX > zone.minX && zone.maxY > zone.minY;
+  return real ? zone : null;
+}
+
+// What each Wireless I/O output is for. The bridge keeps the role itself;
+// it is also sent with every tool change, this makes it take effect now.
+function bridgeRoleLines(settings) {
+  const lines = [];
+  if (settings.waterPumpOutput) lines.push(`pumpidle ${settings.waterPumpIdleSec}`);
+  for (let n = 0; n < 4; n += 1) {
+    const output = `bridge:${n}`;
+    const role = String(settings.clampAuxOutput) === output ? 'drawbar'
+      : settings.waterPumpOutput === output ? 'pump' : 'none';
+    lines.push(`role ${n} ${role}`);
+  }
+  return lines;
+}
+
+function onSettingsApplied(settings) {
+  const host = typeof pluginContext !== 'undefined' ? pluginContext : null;
+  if (!host || !settings) return;
+
+  // Pro only: Community has no keepout, so no setKeepoutZones.
+  if (typeof host.setKeepoutZones === 'function') {
+    let limits = null;
+    try { limits = typeof host.getMachineLimits === 'function' ? host.getMachineLimits() : null; } catch (_) { limits = null; }
+    const zone = keepoutZoneToPublish(settings, limits || settings.machineLimits);
+    if (zone) host.setKeepoutZones([zone]);
+  }
+
+  const dongle = host.dongle;
+  if (dongle && typeof dongle.getDevices === 'function' && typeof dongle.send === 'function') {
+    const bridge = Array.from(dongle.getDevices() || []).find((d) => d && d.name === BRIDGE_DEVICE);
+    if (bridge && bridge.connected) {
+      for (const line of bridgeRoleLines(settings)) dongle.send(BRIDGE_DEVICE, line);
+    }
+  }
+}
+
 function onToolChangeStart(event, settings) {
   _toolChangeActive = true;
   closeToolAsk();
@@ -3179,6 +3528,7 @@ function onBeforeCommand(commands, context, settings) {
   if (context && context.safeZHeight !== undefined) {
     settings.zSafe = context.safeZHeight;
   }
+  settings.machineLimits = liveMachineLimits(settings, context) || settings.machineLimits || null;
   requireOutputDevice(commands, settings);
   gateSpindleUnclamp(commands, context, settings);
   handleTLSCommand(commands, context, settings);
@@ -3190,7 +3540,7 @@ function onBeforeCommand(commands, context, settings) {
 }
 
 export {
-  onBeforeCommand, onToolChangeStart, onToolChangeEnd, buildInitialConfig, watchToolSensor, toolAskHtml, probeVerifyRoutine, probeVerifyGcode,
+  onBeforeCommand, onToolChangeStart, onToolChangeEnd, onSettingsApplied, keepoutZoneToPublish, bridgeRoleLines, buildInitialConfig, watchToolSensor, toolAskHtml, probeVerifyRoutine, probeVerifyGcode,
   rackEntrance, rackExit, cupEntrance, cupExit, tlsEntrance, tlsExit,
   computeKeepoutZone, slotEntryPoint, slotApproachPoint,
   buildLoadTool, buildUnloadTool, buildSlotNav, buildProbeNav, calculateSlotPosition,

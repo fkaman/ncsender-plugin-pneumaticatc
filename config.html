@@ -1295,6 +1295,14 @@
               <input class="pa-input" type="number" id="pa-keepout-padding" value="60" min="0" step="0.1">
             </div>
           </div>
+
+          <!-- Cup-only: rapid to 5 mm above the slot, then feed the rest at this speed. -->
+          <div id="pa-cup-settings" style="display:none">
+            <div class="pa-field-inline">
+              <label id="pa-label-cup-approach-speed">Approach Speed (mm/min)</label>
+              <input class="pa-input" type="number" id="pa-cup-approach-speed" value="500" min="1" step="1">
+            </div>
+          </div>
         </div>
 
         <!-- Layout — the pattern the slots follow across the rack. -->
@@ -1861,7 +1869,7 @@
         <div class="pa-card" id="pa-adv-toolrack-card">
           <h3 class="pa-card-title">Retractable Tool Rack</h3>
           <p class="pa-card-help">
-            For a rack mounted on an actuator that extends it into position for a load/unload and retracts it clear for the rest of the job. Switch <em>Moving tool rack</em> on, pick the aux output that drives it, and (optionally) the two aux inputs confirming each end of travel — a separate sensor for available and for unavailable, not one sensor read both ways, so a rack stuck mid-travel is caught instead of read as either end. Unlike the sensors above, both of these read as <b>OK when the input is HIGH</b> — invert the port in firmware (<code>$370</code>) if wired the other way round. Leave it off if your rack doesn't move: nothing changes, and the pins you pick are kept for when you switch it back on.
+            For a rack mounted on an actuator that extends it into position for a load/unload and retracts it clear for the rest of the job. Use this one, not <em>Rack Slider / Cover</em>, when the tool setter is on the rack: the slider does not open the rack for <code>$TLS</code> or Measure All Tools, and in its &quot;rack&quot; mode closes it before the tool is measured. Only one of the two can be set up. Switch <em>Moving tool rack</em> on, pick the aux output that drives it, and (optionally) the two aux inputs confirming each end of travel — a separate sensor for available and for unavailable, not one sensor read both ways, so a rack stuck mid-travel is caught instead of read as either end. Unlike the sensors above, both of these read as <b>OK when the input is HIGH</b> — invert the port in firmware (<code>$370</code>) if wired the other way round. Leave it off if your rack doesn't move: nothing changes, and the pins you pick are kept for when you switch it back on.
           </p>
 
           <div class="pa-field-inline">
@@ -1941,6 +1949,58 @@
               <option value="600">10 minutes</option>
               <option value="900">15 minutes</option>
               <option value="1200">20 minutes</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="pa-card" id="pa-adv-rack-cover-card">
+          <h3 class="pa-card-title">Rack Slider / Cover</h3>
+          <p class="pa-card-help">
+            For a rack that slides out of the way or sits under a cover, moved by one output: on opens it, off closes it. The plugin opens it only when a tool change goes to the rack, and waits for it to finish moving before the spindle goes in. It stays closed when a hand-fitted tool is changed, and for the probe unless its holder is on the rack (below). Go to Slot does not open it: open it yourself first.
+          </p>
+          <div class="pa-form-row">
+            <label class="pa-form-label" for="pa-adv-rack-cover-output">
+              Output
+              <span class="pa-help-tip" title="The output that opens the rack. On = open, off = closed. It cannot be the clamp or the water pump output.">?</span>
+            </label>
+            <select id="pa-adv-rack-cover-output" class="pa-select">
+              <option value="-1">Disabled</option>
+            </select>
+          </div>
+          <div class="pa-form-row" id="pa-adv-rack-cover-mode-row" style="display: none">
+            <label class="pa-form-label" for="pa-adv-rack-cover-mode">
+              Open
+              <span class="pa-help-tip" title="Only while at the rack: it opens just before the spindle heads for the rack and closes once the spindle has left, before the tool length measurement, the probe pickup or the manual prompt. For the whole tool change: it opens at the start and closes at the end.">?</span>
+            </label>
+            <select id="pa-adv-rack-cover-mode" class="pa-select">
+              <option value="rack">Only while at the rack</option>
+              <option value="change">For the whole tool change</option>
+            </select>
+          </div>
+          <div class="pa-field-inline" id="pa-adv-rack-cover-probe-row" style="display: none">
+            <label for="pa-adv-rack-cover-probe">
+              Probe holder is on the rack
+              <span class="pa-help-tip" title="On: picking up or putting down the probe opens the rack too, because its holder moves with the rack or sits under the same cover. Off: the probe holder is somewhere else and the rack stays closed for it.">?</span>
+            </label>
+            <label class="pa-toggle">
+              <input type="checkbox" id="pa-adv-rack-cover-probe">
+              <span class="pa-toggle-slider"></span>
+            </label>
+          </div>
+          <div class="pa-form-row" id="pa-adv-rack-cover-sec-row" style="display: none">
+            <label class="pa-form-label" for="pa-adv-rack-cover-sec">
+              Travel Time
+              <span class="pa-help-tip" title="How long the slider or cover takes to open or close. The spindle waits this long after each switch. Set it a little longer than the real travel.">?</span>
+            </label>
+            <select id="pa-adv-rack-cover-sec" class="pa-select">
+              <option value="0.5">0.5 seconds</option>
+              <option value="1">1 second</option>
+              <option value="1.5">1.5 seconds</option>
+              <option value="2">2 seconds</option>
+              <option value="3">3 seconds</option>
+              <option value="5">5 seconds</option>
+              <option value="8">8 seconds</option>
+              <option value="10">10 seconds</option>
             </select>
           </div>
         </div>
@@ -2083,7 +2143,7 @@
   // displays as. Rescale the bounds and drop to step="any" once we know the
   // preference. Metric is left exactly as authored.
   var UNIT_INPUT_IDS = [
-    'pa-slide-distance', 'pa-slide-speed', 'pa-keepout-padding', 'pa-slot-distance',
+    'pa-slide-distance', 'pa-slide-speed', 'pa-cup-approach-speed', 'pa-keepout-padding', 'pa-slot-distance',
     'pa-seek-start-z', 'pa-seek-distance', 'pa-seek-feedrate',
     'pa-slot1-x', 'pa-slot1-y', 'pa-slot1-z', 'pa-slot1-z-custom',
     'pa-toolsetter-x', 'pa-toolsetter-y', 'pa-manualtool-x', 'pa-manualtool-y',
@@ -2737,6 +2797,8 @@
     var holding = $('pa-rack-holding');
     if (!forkBlock || !holding) return;
     forkBlock.style.display = holding.value === 'Cup' ? 'none' : '';
+    var cupBlock = $('pa-cup-settings');
+    if (cupBlock) cupBlock.style.display = holding.value === 'Cup' ? '' : 'none';
   }
   var rackHoldingSelect = $('pa-rack-holding');
   if (rackHoldingSelect) rackHoldingSelect.addEventListener('change', updateRackHoldingVisibility);
@@ -3031,12 +3093,14 @@
       function fill(select, includeDisabled, selectedValue) {
         if (!select) return;
         while (select.firstChild) select.removeChild(select.firstChild);
+        // The moving tool rack's output: it has its own on/off switch, so "no
+        // output" reads as "nothing chosen yet", and it is wired-only (M64/M65),
+        // so it is never offered a wireless output. Every other list (the rack
+        // slider's too) keeps upstream's "Disabled" and wireless outputs.
+        var toolRackList = select.id === 'pa-adv-toolrack-output';
         if (includeDisabled) {
           var opt = document.createElement('option');
-          // Only the tool rack asks for this. "Disabled" would read as a second
-          // on/off next to the Moving tool rack switch; this is just "nothing
-          // chosen yet".
-          opt.value = '-1'; opt.textContent = 'Select output…';
+          opt.value = '-1'; opt.textContent = toolRackList ? 'Select output…' : 'Disabled';
           select.appendChild(opt);
         }
         ['M8', 'M7'].forEach(function(code) {
@@ -3060,9 +3124,7 @@
         // Also listed when one is already selected, so a saved choice never
         // renders blank while the bridge is unpaired.
         var selectedBridge = /^bridge:[0-3]$/.test(String(selectedValue));
-        // includeDisabled is only set for the moving tool rack's output, which
-        // is wired-only (M64/M65), so it is never offered a wireless output.
-        if ((bridgePaired || selectedBridge) && !includeDisabled) {
+        if ((bridgePaired || selectedBridge) && !toolRackList) {
           for (var b = 0; b < 4; b += 1) {
             var bopt = document.createElement('option');
             bopt.value = 'bridge:' + b;
@@ -3076,6 +3138,11 @@
       }
       fill($('pa-clamp-aux'), false, initialConfig.clampAuxOutput);
       fill($('pa-adv-toolrack-output'), true, initialConfig.toolRackAuxOutput);
+      // Keep what is picked now: the list may be rebuilt after the user chose.
+      var rackSel = $('pa-adv-rack-cover-output');
+      fill(rackSel, true, rackSel ? rackSel.value : -1);
+      if (rackSel && rackSel.selectedIndex < 0) rackSel.value = '-1';
+      showRackCoverRows();
       // Re-apply the profile now the real option names exist, so a locked
       // field shows "Aux Out P1" (or the user's alias) rather than a
       // placeholder — and so the value survives the list being rebuilt.
@@ -3227,6 +3294,26 @@
       $('pa-adv-water-pump-idle').value = String(initialConfig.waterPumpIdleSec || 600);
       showWaterPumpRow();
     })();
+    (function() {
+      // The real output list arrives later (populateAuxOutputs); until then
+      // the saved choice is its own option, so a save can't lose it.
+      var sel = $('pa-adv-rack-cover-output');
+      var saved = initialConfig.rackCoverOutput;
+      var has = saved !== undefined && saved !== null && saved !== '' && String(saved) !== '-1';
+      if (has) {
+        var opt = document.createElement('option');
+        opt.value = String(saved);
+        opt.textContent = /^bridge:[0-3]$/.test(String(saved))
+          ? 'Wireless I/O OUT' + (Number(String(saved).slice(7)) + 1)
+          : (typeof saved === 'number' ? 'Aux Out P' + saved : String(saved));
+        sel.appendChild(opt);
+        sel.value = String(saved);
+      }
+      $('pa-adv-rack-cover-mode').value = initialConfig.rackCoverMode === 'change' ? 'change' : 'rack';
+      $('pa-adv-rack-cover-sec').value = String(initialConfig.rackCoverSec || 2);
+      $('pa-adv-rack-cover-probe').checked = !!initialConfig.rackCoverForProbe;
+      showRackCoverRows();
+    })();
 
     // Profile last, so it can lock/overwrite the pin fields it owns. Silent:
     // restoring saved state isn't a user edit.
@@ -3239,6 +3326,7 @@
     $('pa-slide-distance').value = fmtCoord(initialConfig.slideDistance ?? 40);
     $('pa-keepout-padding').value = fmtCoord(initialConfig.keepoutPadding ?? 60);
     $('pa-slide-speed').value    = fmtCoord(initialConfig.slideSpeed ?? 500);
+    $('pa-cup-approach-speed').value = fmtCoord(initialConfig.cupApproachSpeed ?? 500);
     $('pa-slot-distance').value  = fmtCoord(initialConfig.slotDistance ?? initialConfig.pocketDistance ?? 60);
     $('pa-seek-start-z').value   = fmtCoord(initialConfig.tlsSeekStartZ ?? initialConfig.zSafe ?? -5);
     $('pa-seek-distance').value  = fmtCoord(initialConfig.seekDistance ?? 50);
@@ -3363,6 +3451,7 @@
     $('pa-label-slot-distance').textContent = 'Slot Distance (' + u + ')';
     $('pa-label-slide-distance').textContent = 'Slide Distance (' + u + ')';
     $('pa-label-slide-speed').textContent = 'Slide Speed (' + f + ')';
+    $('pa-label-cup-approach-speed').textContent = 'Approach Speed (' + f + ')';
     $('pa-label-keepout-padding').textContent = 'Safety Margin (' + u + ')';
     $('pa-label-probe-slide-distance').textContent = 'Slide Distance (' + u + ')';
     $('pa-label-probe-slide-speed').textContent = 'Slide Speed (' + f + ')';
@@ -3387,6 +3476,15 @@
     if (idleRow) idleRow.style.display = $('pa-adv-water-pump').checked ? '' : 'none';
   }
   $('pa-adv-water-pump').addEventListener('change', showWaterPumpRow);
+  function showRackCoverRows() {
+    var sel = $('pa-adv-rack-cover-output');
+    var on = !!sel && sel.value !== '-1' && sel.value !== '';
+    ['pa-adv-rack-cover-mode-row', 'pa-adv-rack-cover-probe-row', 'pa-adv-rack-cover-sec-row'].forEach(function(id) {
+      var row = $(id);
+      if (row) row.style.display = on ? '' : 'none';
+    });
+  }
+  $('pa-adv-rack-cover-output').addEventListener('change', showRackCoverRows);
   function showQuickReleaseRow() {
     var row = $('pa-adv-quick-release-sec-row');
     if (row) row.style.display = $('pa-adv-quick-release').checked ? '' : 'none';
@@ -3494,6 +3592,11 @@
       // Wireless I/O itself switches it from the spindle speed (role <n> pump).
       waterPumpOutput: $('pa-adv-water-pump').checked ? $('pa-adv-water-pump-output').value : '',
       waterPumpIdleSec: parseInt($('pa-adv-water-pump-idle').value, 10) || 600,
+      // Output that opens a rack slider or cover (-1 = none), and when.
+      rackCoverOutput: parseAuxValue($('pa-adv-rack-cover-output')),
+      rackCoverMode: $('pa-adv-rack-cover-mode').value === 'change' ? 'change' : 'rack',
+      rackCoverSec: parseFloat($('pa-adv-rack-cover-sec').value) || 2,
+      rackCoverForProbe: $('pa-adv-rack-cover-probe').checked,
       rackHolding: $('pa-rack-holding').value || 'Fork',
 
       orientation: segOrientation ? segOrientation.get() : 'Y',
@@ -3510,6 +3613,7 @@
       slideDirection: segSlideDir ? segSlideDir.get() : 'Negative',
       slideDistance: toMetric(parseFloatOr($('pa-slide-distance').value, 40)),
       slideSpeed: toMetric(parseFloatOr($('pa-slide-speed').value, 500)),
+      cupApproachSpeed: toMetric(parseFloatOr($('pa-cup-approach-speed').value, 500)),
       keepoutPadding: toMetric(parseFloatOr($('pa-keepout-padding').value, 60)),
 
       tlsMode: tlsMode,
@@ -3639,23 +3743,41 @@
   // when the fetches fail — the setting is still valid, just wider.
   async function computeKeepoutFromSettings(p) {
     if (!p.slots || p.slots < 1) return null;
-    var slotsN = p.slots;
-    var slot1 = p.slot1;
-    var slotDist = p.slotDistance || 0;
     var pad = p.keepoutPadding || 0;
-    var dirSign = p.direction === 'Positive' ? 1 : -1;
-    var orientationY = p.orientation === 'Y';
-    var slot1Par  = orientationY ? slot1.y : slot1.x;
-    var slot1Perp = orientationY ? slot1.x : slot1.y;
-    var slotNPar  = slot1Par + (slotsN - 1) * slotDist * dirSign;
-    var parMin  = Math.min(slot1Par, slotNPar) - pad;
-    var parMax  = Math.max(slot1Par, slotNPar) + pad;
-    var perpMin = slot1Perp - pad;
-    var perpMax = slot1Perp + pad;
-    var minX = orientationY ? perpMin : parMin;
-    var maxX = orientationY ? perpMax : parMax;
-    var minY = orientationY ? parMin  : perpMin;
-    var maxY = orientationY ? parMax  : perpMax;
+    var minX, maxX, minY, maxY;
+
+    if (p.layoutMode === 'custom') {
+      // Custom layout: every slot has its own position (e.g. two rows), so
+      // the zone is the box around all of them. The linear fields below
+      // are left at their defaults in this mode and must not be used.
+      var coords = (p.slotCoords || []).filter(function(c) {
+        return c && Number.isFinite(c.x) && Number.isFinite(c.y);
+      });
+      if (coords.length === 0) return null;
+      var xs = coords.map(function(c) { return c.x; });
+      var ys = coords.map(function(c) { return c.y; });
+      minX = Math.min.apply(null, xs) - pad;
+      maxX = Math.max.apply(null, xs) + pad;
+      minY = Math.min.apply(null, ys) - pad;
+      maxY = Math.max.apply(null, ys) + pad;
+    } else {
+      var slotsN = p.slots;
+      var slot1 = p.slot1;
+      var slotDist = p.slotDistance || 0;
+      var dirSign = p.direction === 'Positive' ? 1 : -1;
+      var orientationY = p.orientation === 'Y';
+      var slot1Par  = orientationY ? slot1.y : slot1.x;
+      var slot1Perp = orientationY ? slot1.x : slot1.y;
+      var slotNPar  = slot1Par + (slotsN - 1) * slotDist * dirSign;
+      var parMin  = Math.min(slot1Par, slotNPar) - pad;
+      var parMax  = Math.max(slot1Par, slotNPar) + pad;
+      var perpMin = slot1Perp - pad;
+      var perpMax = slot1Perp + pad;
+      minX = orientationY ? perpMin : parMin;
+      maxX = orientationY ? perpMax : parMax;
+      minY = orientationY ? parMin  : perpMin;
+      maxY = orientationY ? parMax  : perpMax;
+    }
 
     var limits = await getMachineLimits();
     if (limits) {
@@ -3712,9 +3834,26 @@
     if (rackSwitch && rackSwitch.checked && parseAuxValue($('pa-adv-toolrack-output')) === -1) {
       throw new Error('The moving tool rack is switched on but no aux output is selected. Pick the output that drives it (Advanced tab), or switch the rack off.');
     }
+    // Two features would drive the same rack. The moving tool rack covers the
+    // tool setter on the rack ($TLS, Measure All Tools) and checks its end
+    // stops; the Rack Slider / Cover does neither. Only one of them, so the
+    // rack is never driven twice or by the wrong one.
+    var coverSel = $('pa-adv-rack-cover-output');
+    if (rackSwitch && rackSwitch.checked && coverSel && parseAuxValue(coverSel) !== -1) {
+      throw new Error('Both the Moving tool rack and the Rack Slider / Cover are set up. Use one of them: set the Rack Slider / Cover output to Disabled, or switch the Moving tool rack off (Advanced tab).');
+    }
     var payload = gatherFormData();
+    // The machine's travel, for the routing: it never goes round the rack on
+    // a side that is off the bed. Kept as it was when it can't be read now
+    // (controller not connected).
+    var travel = await getMachineLimits();
+    payload.machineLimits = travel || initialConfig.machineLimits || null;
+    initialConfig.machineLimits = payload.machineLimits;
     if (payload.waterPumpOutput && payload.waterPumpOutput === String(payload.clampAuxOutput))
       throw new Error('the water pump and the clamp valve are on the same Wireless I/O output. Pick another pump output.');
+    if (String(payload.rackCoverOutput) !== '-1'
+        && (String(payload.rackCoverOutput) === String(payload.clampAuxOutput) || String(payload.rackCoverOutput) === String(payload.waterPumpOutput)))
+      throw new Error('the rack slider is on the same output as the clamp valve or the water pump. Pick another output for it.');
     var res = await fetch(BASE_URL + '/api/plugins/com.ncsender.pneumaticatc/settings', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },

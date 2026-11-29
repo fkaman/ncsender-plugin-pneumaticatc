@@ -32,6 +32,9 @@ import {
   onToolChangeStart,
   watchToolSensor,
   onToolChangeEnd,
+  onSettingsApplied,
+  keepoutZoneToPublish,
+  bridgeRoleLines,
   buildInitialConfig,
   computeKeepoutZone,
   slotEntryPoint,
@@ -1028,8 +1031,10 @@ describe('buildUnloadTool — Cup routes around keepout (regression)', () => {
     // the unclamp aux fires, a G1 back-off retracts to slot.z + offset
     // at drawbarFeedrate — this overlaps with the pneumatic push so the
     // tool holder stays on the cup lip while the drawbar releases.
-    assert.ok(lines.some(l => l === 'G53 G0 Z-100'),
-      'unload initial descent should be to slot.z (with clamped tool still in cup position)');
+    assert.ok(lines.some(l => l === 'G53 G0 Z-95'),
+      'unload rapids only to slot.z + 5 (cup slow zone)');
+    assert.ok(lines.some(l => l === 'G53 G1 Z-100 F500'),
+      'unload feeds the last 5 mm to slot.z at the cup approach speed');
     assert.ok(lines.some(l => l === 'G53 G1 Z-99 F300'),
       'unload should G1 back off to slot.z + drawbarOffset at drawbarFeedrate after unclamp aux');
     assert.ok(lines.some(l => l === `G53 G0 Z${CUP_RACK.zSafe || 0}`),
@@ -1220,12 +1225,14 @@ describe('buildLoadTool — drawbar offset compensation (regression)', () => {
       CUP_RACK, 1, slotPos, '', false, { x: 60, y: 120 }, false
     );
     const lines = motionLines(gcode);
-    assert.ok(lines.some(l => l === 'G53 G0 Z-99'),
-      'first Z descent should be G0 rapid to slot.z + drawbarOffset (approach at drawbar-open height)');
+    assert.ok(lines.some(l => l === 'G53 G0 Z-95'),
+      'first Z descent should be G0 rapid to slot.z + 5 (cup slow zone)');
+    assert.ok(lines.some(l => l === 'G53 G1 Z-99 F500'),
+      'then feed to slot.z + drawbarOffset at the cup approach speed');
     assert.ok(lines.some(l => l === 'G53 G1 Z-100 F300'),
       'seat should be G1 (feedrate move) to slot.z at drawbarFeedrate — overlaps with pneumatic clamp actuation');
     // Clamp aux (M65 P2) must fire BETWEEN the G0 approach and the G1 seat.
-    const approachIdx = lines.indexOf('G53 G0 Z-99');
+    const approachIdx = lines.indexOf('G53 G1 Z-99 F500');
     const seatIdx     = lines.indexOf('G53 G1 Z-100 F300');
     const clampIdx    = lines.findIndex(l => l === 'M65 P2');
     assert.ok(clampIdx > approachIdx && clampIdx < seatIdx,
@@ -1236,12 +1243,14 @@ describe('buildLoadTool — drawbar offset compensation (regression)', () => {
     const slotPos = calculateSlotPosition(CUP_RACK, 1);
     const gcode = buildUnloadTool(CUP_RACK, 1, slotPos, { x: 60, y: 120 });
     const lines = motionLines(gcode);
-    assert.ok(lines.some(l => l === 'G53 G0 Z-100'),
-      'first Z descent should be G0 rapid to slot.z (with clamped tool)');
+    assert.ok(lines.some(l => l === 'G53 G0 Z-95'),
+      'first Z descent should be G0 rapid to slot.z + 5 (cup slow zone)');
+    assert.ok(lines.some(l => l === 'G53 G1 Z-100 F500'),
+      'then feed to slot.z at the cup approach speed');
     assert.ok(lines.some(l => l === 'G53 G1 Z-99 F300'),
       'back-off should be G1 to slot.z + drawbarOffset at drawbarFeedrate — overlaps with pneumatic unclamp actuation');
     // Unclamp aux (M64 P2) must fire BETWEEN the descent and the back-off.
-    const descentIdx = lines.indexOf('G53 G0 Z-100');
+    const descentIdx = lines.indexOf('G53 G1 Z-100 F500');
     const backoffIdx = lines.indexOf('G53 G1 Z-99 F300');
     const unclampIdx = lines.findIndex(l => l === 'M64 P2');
     assert.ok(unclampIdx > descentIdx && unclampIdx < backoffIdx,
@@ -2288,7 +2297,7 @@ describe('sensor guards — drawbar and tool-in-spindle', () => {
     assert.ok(slideOut > tisRead,
       `the fork slide-out must come after both checks — got slideOut=${slideOut}, tisRead=${tisRead}`);
     assert.ok(ls.includes('(MSG, PLUGIN_PNEUMATICATC:DRAWBAR_FAILED_TO_CLOSE)'));
-    assert.ok(ls.includes('(MSG, PLUGIN_PNEUMATICATC:TOOL_FAILED_TO_SEAT)'));
+    assert.ok(ls.includes('(MSG, PLUGIN_PNEUMATICATC:TOOL_NOT_PICKED_UP_2)'));
   });
 
   test('load from empty also verifies the release before descending onto the shank', () => {
@@ -2706,6 +2715,37 @@ describe('Sienci profile turns the Sienci keepout off around rack moves', () => 
     const lines = commands.map((c) => c.command.trim());
     assert.ok(lines.some((l) => l.startsWith('M960 P0')));
     assert.ok(!lines.some((l) => l.startsWith('M960 P1')));
+  });
+});
+
+describe('Sienci profile clamps a pickup at Load Z', () => {
+  // Sienci's TC.macro clamps at Load Z. Clamping 1 mm higher missed the pull
+  // stud on a Sienci kit: the tool sensor read empty and the holder came up
+  // half-held.
+  const base = { slots: 3, slot1: { x: -115, y: 40, z: -100 }, slotDistance: 80, zSafe: -5, clampAuxOutput: 1, rackHolding: 'Fork' };
+  const pickup = (extra) => {
+    const settings = buildInitialConfig({ ...base, ...extra });
+    const slotPos = calculateSlotPosition(settings, 2);
+    const lines = motionLines(buildLoadTool(settings, 2, slotPos, '', false, { x: 60, y: 120 }, false));
+    return lines.slice(lines.findIndex((l) => l === 'M64 P1'));
+  };
+
+  test('feeds down to Load Z with the drawbar open, then clamps there', () => {
+    for (const taperBlow of [true, false]) {
+      const lines = pickup({ atcProfile: 'sienci', taperBlow });
+      const clamp = lines.indexOf('M65 P1');
+      assert.ok(clamp > 0, 'clamps');
+      assert.ok(lines.slice(0, clamp).some((l) => /^G53 G[01] Z-100( |$)/.test(l)), 'reaches Load Z before the clamp');
+      assert.ok(!lines.some((l) => /^G53 G[01] Z-99( |$)/.test(l)), 'never stops 1 mm high');
+      assert.ok(!lines.slice(clamp).some((l) => /^G53 G1 Z-100 F300/.test(l)), 'no seat move after the clamp');
+    }
+  });
+
+  test('other profiles keep the 1 mm clamp-and-seat', () => {
+    const lines = pickup({});
+    const clamp = lines.indexOf('M65 P1');
+    assert.ok(lines.slice(0, clamp).some((l) => /^G53 G[01] Z-99( |$)/.test(l)));
+    assert.ok(lines.slice(clamp).includes('G53 G1 Z-100 F300'));
   });
 });
 
@@ -3585,7 +3625,8 @@ describe('Abort at a drawbar or tool-sensor prompt returns to origin', () => {
 
   test('the offer precedes the message, the block follows the M0', () => {
     const lines = program({ ...bridge, rackHolding: 'Cup' });
-    const msg = lines.indexOf('(MSG, PLUGIN_PNEUMATICATC:TOOL_FAILED_TO_SEAT)');
+    const msg = lines.indexOf('(MSG, PLUGIN_PNEUMATICATC:TOOL_NOT_PICKED_UP_1)');
+    assert.ok(msg > 0);
     assert.equal(lines[msg - 1], '(GATE_ABORT_OFFERED)');
     assert.equal(lines[msg + 1], 'M0');
     assert.equal(lines[msg + 2], '(GATE_ABORT)');
@@ -3983,16 +4024,101 @@ describe('sensor checks — retry, then abort only', () => {
     }
   });
 
-  test('drawbar closed: Retry clamps again; tool checks: Retry only re-reads', () => {
+  test('drawbar closed: Retry clamps again', () => {
     const s = cfg(bridge);
     const ls = lines(buildLoadTool(s, 2, calculateSlotPosition(s, 2), '', false, { x: 0, y: 0 }, false));
     const closed = elseBlocks(ls, '(DONGLE_WAIT:xio:in0=0:0:1:else)').map(outside);
     assert.equal(closed.length, 3);
     assert.equal(closed[0][0], '(MSG, PLUGIN_PNEUMATICATC:DRAWBAR_FAILED_TO_CLOSE)', 'nothing to undo first');
     assert.deepEqual(closed[0].slice(closed[0].indexOf('M0') + 1), ['G4 P0', '(DONGLE:xio:out 0 0)', 'G4 P0.5']);
-    const present = elseBlocks(ls, '(DONGLE_WAIT:xio:in1=1:0:0.5:else)').map(outside);
-    assert.deepEqual(present[0], ['(MSG, PLUGIN_PNEUMATICATC:TOOL_FAILED_TO_SEAT)', 'M0', 'G4 P0.5']);
-    assert.deepEqual(present[2], ['(MSG, PLUGIN_PNEUMATICATC:TOOL_FAILED_TO_SEAT_FINAL)', 'M0']);
+  });
+
+  // A tool missing from its slot is the usual reason for "no tool": the
+  // operator forgot to put it in. Retry used to only read the sensor again,
+  // which can never pass on an empty slot.
+  for (const rackHolding of ['Fork', 'Cup']) {
+    test(`${rackHolding}: no tool picked up: the spindle clears the slot, then Retry runs the pickup again`, () => {
+      const s = cfg({ ...bridge, rackHolding });
+      const slot = calculateSlotPosition(s, 2);
+      const ls = lines(buildLoadTool(s, 2, slot, '', false, { x: 0, y: 0 }, false));
+      const blocks = elseBlocks(ls, '(DONGLE_WAIT:xio:in1=1:0:0.5:else)').map(outside);
+      assert.equal(blocks.length, 3, 'two retries, then abort only');
+      const engaged = `G53 G0 X${slot.engaged.x} Y${slot.engaged.y}`;
+      for (const [i, b] of blocks.entries()) {
+        const last = i === 2;
+        const msg = b.indexOf(`(MSG, PLUGIN_PNEUMATICATC:TOOL_NOT_PICKED_UP${last ? '_FINAL' : ''}_2)`);
+        assert.ok(msg > 0, `block ${i}: its prompt`);
+        const before = b.slice(0, msg);
+        const after = b.slice(b.indexOf('M0') + 1);
+        // Before asking: up to safe Z, a fork sideways first; the drawbar is not touched.
+        assert.equal(before[before.length - 1], 'G53 G0 Z0', `block ${i}: at safe Z before the prompt`);
+        if (rackHolding === 'Fork')
+          assert.match(before[0], new RegExp(`^G53 G1 X${slot.approach.x} Y${slot.approach.y} F\\d+$`), 'fork: slides out first');
+        else assert.deepEqual(before, ['G53 G0 Z0'], 'cup: straight up');
+        assert.ok(!before.some((l) => /DONGLE:xio:out/.test(l)), `block ${i}: clears the slot without switching the drawbar`);
+        if (last) {
+          assert.deepEqual(after, [], 'nothing to retry after the last prompt');
+          continue;
+        }
+        // Retry: over the slot, release, down, clamp.
+        assert.equal(after[0], engaged, 'back over the slot');
+        const release = after.indexOf('(DONGLE:xio:out 0 1)');
+        const clamp = after.indexOf('(DONGLE:xio:out 0 0)');
+        const down = after.findIndex((l) => /^G53 G[01] Z-/.test(l));
+        assert.ok(release > 0 && down > release && clamp > down, `release, descend, clamp: ${after.join(' | ')}`);
+        assert.ok(/^G4 P/.test(after[after.length - 1]), 'settles before the sensor is read again');
+        assert.ok(!after.some((l) => /^M61/.test(l)), 'the tool is not declared loaded by the retry');
+      }
+      // After the checks the load carries on as it always did.
+      const tail = ls.slice(ls.lastIndexOf('(DONGLE_END)') + 1);
+      assert.ok(tail.includes('M61 Q2'));
+      assert.equal(tail.filter((l) => l === 'G53 G0 Z0').length, 1);
+    });
+  }
+
+  test('taper blow: the repeated pickup opens the drawbar just above the holder, like the first one', () => {
+    const s = cfg({ ...bridge, taperBlow: true, rackHolding: 'Cup' });
+    const ls = lines(buildLoadTool(s, 2, calculateSlotPosition(s, 2), '', false, { x: 0, y: 0 }, false));
+    const retry = elseBlocks(ls, '(DONGLE_WAIT:xio:in1=1:0:0.5:else)').map(outside)[0];
+    const after = retry.slice(retry.indexOf('M0') + 1);
+    const above = after.indexOf('G53 G0 Z-80');   // slot Z -100 + 20
+    assert.ok(above > 0 && after.indexOf('(DONGLE:xio:out 0 1)') > above, 'released 20 mm above the holder, not at safe Z');
+  });
+
+  test('wired clamp and wired sensor: the same pickup, inside the o-word blocks', () => {
+    const s = cfg({ clampAuxOutput: 1, drawbarInput: 3, toolSensorInput: 5, rackHolding: 'Cup' });
+    const ls = lines(buildLoadTool(s, 2, calculateSlotPosition(s, 2), '', false, { x: 0, y: 0 }, false));
+    const first = ls.slice(ls.indexOf('o2120 if [#5399 EQ -1]'), ls.indexOf('o2120 endif'));
+    assert.ok(first.includes('(MSG, PLUGIN_PNEUMATICATC:TOOL_NOT_PICKED_UP_2)'));
+    const after = first.slice(first.indexOf('(GATE_END)') >= 0 ? first.indexOf('(GATE_END)') + 1 : first.indexOf('M0') + 1);
+    assert.ok(after.indexOf('M64 P1') >= 0 && after.indexOf('M65 P1') > after.indexOf('M64 P1'), 'release then clamp');
+    assert.equal(after[after.length - 1], 'M66 P5 L4 Q0.5', 're-reads the sensor inside the block');
+    const fin = ls.slice(ls.indexOf('o2122 if [#5399 EQ -1]'), ls.indexOf('o2122 endif'));
+    assert.ok(fin.includes('(MSG, PLUGIN_PNEUMATICATC:TOOL_NOT_PICKED_UP_FINAL_2)'));
+    assert.ok(!fin.includes('M64 P1'), 'the last prompt never releases');
+  });
+
+  // ncSender sends a Wireless I/O line even from an o-word branch the
+  // controller skips. With a wired sensor the pickup would sit in such a
+  // branch, and its release would open the drawbar on a tool gripped fine.
+  test('Wireless I/O clamp with a wired tool sensor keeps the plain re-read', () => {
+    const s = cfg({ clampAuxOutput: 'bridge:0', toolSensorInput: 5, rackHolding: 'Cup' });
+    const ls = lines(buildLoadTool(s, 2, calculateSlotPosition(s, 2), '', false, { x: 0, y: 0 }, false));
+    assert.ok(ls.includes('(MSG, PLUGIN_PNEUMATICATC:TOOL_FAILED_TO_SEAT)'));
+    assert.ok(!ls.some((l) => /TOOL_NOT_PICKED_UP/.test(l)));
+    let depth = 0;
+    for (const l of ls) {
+      if (/^o\d+ endif/i.test(l)) depth -= 1;
+      if (depth > 0) assert.ok(!/DONGLE:xio:out/.test(l), `no drawbar switch inside an o-word branch: ${l}`);
+      if (/^o\d+ if /i.test(l)) depth += 1;
+    }
+  });
+
+  test('the probe holder and the unload keep their re-read', () => {
+    const s = cfg(bridge);
+    const ls = lines(buildUnloadTool(s, 1, calculateSlotPosition(s, 1), { x: 0, y: 0 }));
+    assert.ok(ls.includes('(MSG, PLUGIN_PNEUMATICATC:TOOL_STILL_GRIPPED)'));
+    assert.ok(!ls.some((l) => /TOOL_NOT_PICKED_UP/.test(l)));
   });
 
   test('wired: each retry re-reads inside its own block', () => {
@@ -4013,9 +4139,537 @@ describe('sensor checks — retry, then abort only', () => {
   test('the manifest offers Retry, and the last prompt Abort only', async () => {
     const { readFileSync } = await import('node:fs');
     const m = JSON.parse(readFileSync(new URL('./manifest.json', import.meta.url))).messages;
-    for (const id of ['DRAWBAR_FAILED_TO_OPEN', 'DRAWBAR_FAILED_TO_CLOSE', 'TOOL_FAILED_TO_SEAT', 'TOOL_STILL_GRIPPED']) {
+    for (const id of ['DRAWBAR_FAILED_TO_OPEN', 'DRAWBAR_FAILED_TO_CLOSE', 'TOOL_FAILED_TO_SEAT', 'TOOL_STILL_GRIPPED', 'TOOL_NOT_PICKED_UP']) {
       assert.equal(m[id].continueLabel, 'Retry', id);
       assert.equal(m[`${id}_FINAL`].continueLabel, '', `${id}_FINAL: no Continue`);
     }
+  });
+});
+
+describe('custom layout: the keepout box comes from the custom slot coordinates', () => {
+  // Reported setup: Cup rack, custom slot X/Y, Slot 1 X/Y left at 0,0.
+  // The router used to avoid a phantom box at machine 0,0 and sent
+  // TLS -> origin through X-60 (outside travel, ALARM:2).
+  const custom = {
+    orientation: 'Y', direction: 'Negative', slideDirection: 'Negative',
+    keepoutPadding: 60, slideDistance: 40, slots: 2, slotDistance: 60,
+    rackHolding: 'Cup', layoutMode: 'custom', slot1: { x: 0, y: 0, z: -100 },
+    slotCoords: [{ n: 1, x: 189.733, y: 135.949 }, { n: 2, x: 164.89, y: 60.879 }],
+  };
+
+  test('computeKeepoutZone wraps the custom slots, not Slot 1', () => {
+    const z = computeKeepoutZone(custom);
+    assert.deepEqual(
+      [z.minX, z.maxX, z.minY, z.maxY].map((v) => +v.toFixed(3)),
+      [104.89, 249.733, 0.879, 195.949],
+    );
+  });
+
+  test('TLS -> front-left origin never goes to negative X', () => {
+    const out = tlsExit(176.47, 29.935, { x: 0, y: 75 }, custom);
+    assert.ok(!/X-/.test(out), out);
+  });
+
+  test('every waypoint stays out of the custom box', () => {
+    const z = computeKeepoutZone(custom);
+    const pts = routePoint({ x: 0, y: 75 }, { x: 300, y: 100 }, custom);
+    for (const p of pts.slice(0, -1)) {
+      const inside = p.x > z.minX && p.x < z.maxX && p.y > z.minY && p.y < z.maxY;
+      assert.ok(!inside, JSON.stringify(p));
+    }
+  });
+});
+
+describe('cup approach speed: rapid to 5 mm above the slot, then feed', () => {
+  test('uses the configured speed on unload and load', () => {
+    const rack = { ...CUP_RACK, cupApproachSpeed: 250 };
+    const slotPos = calculateSlotPosition(rack, 1);
+    const unload = motionLines(buildUnloadTool(rack, 1, slotPos, { x: 60, y: 120 }));
+    const load = motionLines(buildLoadTool(rack, 1, slotPos, '', false, { x: 60, y: 120 }, false));
+    assert.ok(unload.includes('G53 G1 Z-100 F250'), unload.join('\n'));
+    assert.ok(load.includes('G53 G1 Z-99 F250'), load.join('\n'));
+    assert.ok(!unload.includes('G53 G0 Z-100') && !load.includes('G53 G0 Z-99'), 'no rapid into the cup');
+  });
+
+  test('fork racks are unchanged', () => {
+    const fork = { ...CUP_RACK, rackHolding: 'Fork', cupApproachSpeed: 250 };
+    const slotPos = calculateSlotPosition(fork, 1);
+    const unload = motionLines(buildUnloadTool(fork, 1, slotPos, { x: 60, y: 120 }));
+    assert.ok(!unload.some((l) => / F250$/.test(l)), unload.join('\n'));
+  });
+});
+
+
+// === Rack slider / cover: an output that opens the rack ===
+//
+// Some racks slide out of the way or sit under a cover. With an output set
+// for it, the plugin opens the rack only when a change goes there, and closes
+// it again: as soon as the spindle has left ('rack'), or at the end of the
+// change ('change'). Never for the probe holder or a hand-fitted tool.
+describe('rack slider output', () => {
+  const OPEN = '(DONGLE:xio:out 2 1)';
+  const CLOSE = '(DONGLE:xio:out 2 0)';
+  const PROBE = 99;   // probe auto-loader
+  const HAND = 7;     // above the 4-slot rack, not the probe: fitted by hand
+  const cfg = (extra = {}) => buildInitialConfig({
+    slots: 4, slot1: { x: -115, y: 40, z: -120 }, slotDistance: 80,
+    zSafe: -5, clampAuxOutput: 0, rackHolding: 'Fork', tlsMode: 'always',
+    toolsetter: { x: 300, y: 300 }, manualTool: { x: 500, y: 500 },
+    rackCoverOutput: 'bridge:2', rackCoverMode: 'rack', rackCoverSec: 2,
+    probe: { enabled: true, toolNumber: PROBE, holding: 'Fork', slideAxis: 'X',
+             slideDirection: 'Negative', slideDistance: 30, slideSpeed: 700, x: 200, y: -100, z: -90,
+             verify: { enabled: false } },
+    ...extra,
+  });
+  const lines = (s, from, to, storedTlo = 0, options = {}) => {
+    const r = buildToolChangeProgram(s, from, to, { x: 0, y: 0, z: 0 }, storedTlo, { x: 0, y: 0 }, options);
+    return (Array.isArray(r) ? r.map((c) => (typeof c === 'string' ? c : (c && c.command) || '')) : [String(r)])
+      .join('\n').split('\n').map((l) => l.trim()).filter(Boolean);
+  };
+  const at = (ls, test) => ls.findIndex((l) => (typeof test === 'string' ? l === test : test.test(l)));
+  const count = (ls, line) => ls.filter((l) => l === line).length;
+  const RACK = [1, 2, 3, 4];
+  const OFF_RACK = [0, PROBE, HAND];
+
+  test('with no output set the program has no rack switching at all', () => {
+    for (const [from, to] of [[0, 1], [1, 2], [2, 0], [1, PROBE], [HAND, 3]]) {
+      const ls = lines(cfg({ rackCoverOutput: -1 }), from, to);
+      assert.ok(!ls.some((l) => /the rack\)$/.test(l) && /^\((Open|Close)/.test(l)), `${from}->${to}`);
+    }
+  });
+
+  test('a change that never goes to the rack leaves it closed', () => {
+    for (const mode of ['rack', 'change']) {
+      for (const from of OFF_RACK) for (const to of OFF_RACK) {
+        if (from === to) continue;
+        const ls = lines(cfg({ rackCoverMode: mode }), from, to);
+        assert.equal(count(ls, OPEN) + count(ls, CLOSE), 0, `${mode} ${from}->${to}`);
+      }
+    }
+  });
+
+  test('a change that goes to the rack opens it once and closes it once, in that order', () => {
+    for (const mode of ['rack', 'change']) for (const tlsMode of ['always', 'library']) {
+      const all = [0, ...RACK, PROBE, HAND];
+      for (const from of all) for (const to of all) {
+        if (from === to || !(RACK.includes(from) || RACK.includes(to))) continue;
+        const ls = lines(cfg({ rackCoverMode: mode, tlsMode }), from, to, tlsMode === 'library' ? -42.5 : 0);
+        const tag = `${mode}/${tlsMode} ${from}->${to}`;
+        assert.equal(count(ls, OPEN), 1, `${tag}: opens`);
+        assert.equal(count(ls, CLOSE), 1, `${tag}: closes`);
+        assert.ok(at(ls, OPEN) < at(ls, CLOSE), `${tag}: order`);
+        // Each switch waits for the queued moves; the spindle waits for the
+        // slider before it goes in.
+        for (const sw of [OPEN, CLOSE]) assert.equal(ls[at(ls, sw) - 1], 'G4 P0', `${tag}: synced`);
+        assert.equal(ls[at(ls, OPEN) + 1], 'G4 P2', `${tag}: travel time`);
+      }
+    }
+  });
+
+  test('the switch lines are never inside an o-word branch', () => {
+    const all = [0, ...RACK, PROBE, HAND];
+    const variants = [
+      {}, { keepZero: true }, { keepZero: true, libraryIfRefMatches: -40 },
+    ];
+    for (const tlsMode of ['always', 'library']) for (const options of variants) {
+      for (const from of all) for (const to of all) {
+        if (from === to) continue;
+        const ls = lines(cfg({ tlsMode }), from, to, -42.5, options);
+        let depth = 0;
+        for (const l of ls) {
+          const u = l.toUpperCase();
+          if (/^O\d+\s+(ENDIF|ENDWHILE|ENDREPEAT)/.test(u)) depth -= 1;
+          if (l === OPEN || l === CLOSE) assert.equal(depth, 0, `${tlsMode} ${JSON.stringify(options)} ${from}->${to}: ${l}`);
+          if (/^O\d+\s+(IF|WHILE|REPEAT)\b/.test(u)) depth += 1;
+        }
+      }
+    }
+  });
+
+  // The property that matters: the spindle is never inside the rack's
+  // keepout box while the rack is closed, and in 'rack' mode the rack is
+  // never open once the spindle has left that box for the last time.
+  test('the spindle is only ever inside the rack while it is open', () => {
+    const all = [0, ...RACK, PROBE, HAND];
+    for (const rackHolding of ['Fork', 'Cup']) for (const mode of ['rack', 'change']) for (const tlsMode of ['always', 'library']) {
+      for (const from of all) for (const to of all) {
+        if (from === to) continue;
+        const s = cfg({ rackHolding, rackCoverMode: mode, tlsMode });
+        const zone = computeKeepoutZone(s);
+        const inside = (p) => p.x > zone.minX + 0.001 && p.x < zone.maxX - 0.001 && p.y > zone.minY + 0.001 && p.y < zone.maxY - 0.001;
+        const ls = lines(s, from, to, tlsMode === 'library' ? -42.5 : 0);
+        const tag = `${rackHolding}/${mode}/${tlsMode} ${from}->${to}`;
+        const pos = { x: 0, y: 0 };
+        let open = false;
+        let tripsWhileOpenAfterLeaving = 0;
+        let everInside = false;
+        for (const l of ls) {
+          if (l === OPEN) { open = true; continue; }
+          if (l === CLOSE) { open = false; continue; }
+          if (l.startsWith('(') || !/G53/.test(l)) continue;
+          const x = /X(-?[\d.]+)/.exec(l), y = /Y(-?[\d.]+)/.exec(l);
+          if (!x && !y) continue;
+          const was = inside(pos);
+          if (x) pos.x = Number(x[1]);
+          if (y) pos.y = Number(y[1]);
+          const now = inside(pos);
+          if (now) { everInside = true; assert.ok(open, `${tag}: inside the rack while it is closed (${l})`); }
+          // A move between two points outside the box, made with the rack
+          // open after the spindle had already been in: the long trips.
+          if (!was && !now && open && everInside) tripsWhileOpenAfterLeaving += 1;
+        }
+        if (mode === 'rack') {
+          assert.equal(tripsWhileOpenAfterLeaving, 0, `${tag}: travels with the rack left open`);
+        }
+      }
+    }
+  });
+
+  test("'rack': from a rack tool to a hand tool it is shut before the trip to the manual station", () => {
+    const ls = lines(cfg(), 2, HAND);
+    assert.ok(at(ls, CLOSE) < at(ls, 'G53 G0 X500 Y500'));
+    assert.ok(at(ls, CLOSE) > at(ls, 'G53 G0 X-55'));
+  });
+
+  test("'rack': it closes before the tool length measurement", () => {
+    for (const from of [0, 2, PROBE, HAND]) {
+      const ls = lines(cfg(), from, 1);
+      assert.ok(at(ls, CLOSE) < at(ls, /^G38\.2 /), `${from}->1`);
+    }
+  });
+
+  test("'change': it stays open through the measurement and closes at the end", () => {
+    const ls = lines(cfg({ rackCoverMode: 'change' }), 2, 1);
+    assert.ok(at(ls, CLOSE) > at(ls, /^G38\.2 /));
+    assert.ok(at(ls, OPEN) < at(ls, /^M5$/) + 12, 'opens at the start');
+  });
+
+  test("'rack': from a rack tool to the probe or a hand tool it closes before the pickup or the prompt", () => {
+    const toProbe = lines(cfg(), 2, PROBE);
+    assert.ok(at(toProbe, CLOSE) < at(toProbe, 'G53 G0 X200 Y-100'), 'before the move onto the holder');
+    assert.ok(at(toProbe, CLOSE) > at(toProbe, 'M61 Q0'), 'after the rack unload');
+    const toHand = lines(cfg(), 2, HAND);
+    assert.ok(at(toHand, CLOSE) < at(toHand, /PLUGIN_PNEUMATICATC:MANUAL_/), 'before the manual prompt');
+  });
+
+  test("'rack': from the probe or a hand tool to a rack tool it opens only after that tool is put away", () => {
+    const fromHand = lines(cfg(), HAND, 2);
+    assert.ok(at(fromHand, OPEN) > at(fromHand, /PLUGIN_PNEUMATICATC:MANUAL_/), 'after the manual prompt');
+    const fromProbe = lines(cfg(), PROBE, 2);
+    assert.ok(at(fromProbe, OPEN) > at(fromProbe, /probeUnload|probe.*holder/i), 'after the probe is back');
+  });
+
+  test('a probe holder on the rack opens it too, when set so', () => {
+    const all = [0, ...RACK, PROBE, HAND];
+    for (const mode of ['rack', 'change']) for (const tlsMode of ['always', 'library']) {
+      for (const from of all) for (const to of all) {
+        if (from === to) continue;
+        const ls = lines(cfg({ rackCoverMode: mode, tlsMode, rackCoverForProbe: true }), from, to, tlsMode === 'library' ? -42.5 : 0);
+        const tag = `${mode}/${tlsMode} ${from}->${to}`;
+        const visits = [from, to].some((n) => RACK.includes(n) || n === PROBE);
+        assert.equal(count(ls, OPEN), visits ? 1 : 0, `${tag}: opens`);
+        assert.equal(count(ls, CLOSE), visits ? 1 : 0, `${tag}: closes`);
+        if (visits) assert.ok(at(ls, OPEN) < at(ls, CLOSE), `${tag}: order`);
+      }
+    }
+    // Open before the spindle goes onto the holder, closed only after it is done there.
+    const pick = lines(cfg({ rackCoverForProbe: true }), 0, PROBE);
+    assert.ok(at(pick, OPEN) < at(pick, 'G53 G0 X200 Y-100'));
+    assert.ok(at(pick, CLOSE) > at(pick, `M61 Q${PROBE}`));
+    const drop = lines(cfg({ rackCoverForProbe: true }), PROBE, HAND);
+    assert.ok(at(drop, OPEN) < at(drop, 'M61 Q0'));
+  });
+
+  test('a hand-fitted tool never opens it, whatever the settings', () => {
+    for (const mode of ['rack', 'change']) for (const rackCoverForProbe of [false, true]) {
+      for (const [from, to] of [[0, HAND], [HAND, 0], [HAND, HAND + 1]]) {
+        const ls = lines(cfg({ rackCoverMode: mode, rackCoverForProbe }), from, to);
+        assert.equal(count(ls, OPEN) + count(ls, CLOSE), 0, `${mode} ${from}->${to}`);
+      }
+    }
+  });
+
+  test('a controller aux output works the same way', () => {
+    const ls = lines(cfg({ rackCoverOutput: 3 }), 0, 1);
+    assert.equal(count(ls, 'M64 P3'), 1);
+    assert.equal(count(ls, 'M65 P3'), 1);
+    assert.equal(ls[at(ls, 'M64 P3') - 1], 'G4 P0');
+  });
+
+  test('the clamp output can never be the rack output', () => {
+    assert.equal(buildInitialConfig({ clampAuxOutput: 'bridge:2', rackCoverOutput: 'bridge:2' }).rackCoverOutput, -1);
+    assert.equal(buildInitialConfig({ clampAuxOutput: 1, rackCoverOutput: 1 }).rackCoverOutput, -1);
+  });
+});
+
+
+// === A rack closer to the end of travel than its keepout padding ===
+//
+// Reported setup (cup rack, Sienci, home back-left): slot at X37.5, padding
+// 60, so the box's low-X edge is at X-22.5, off the bed. With the spindle or
+// the tool setter in line with the rack the route picked that edge and the
+// first move of the change was `G53 G0 X-22.502` -> ALARM:2.
+describe('routing stays inside the machine travel', () => {
+  const LIMITS = { minX: 0, maxX: 1213.499, minY: -810.531, maxY: 0 };
+  const cfg = (extra = {}) => buildInitialConfig({
+    slots: 2, slot1: { x: 37.498, y: -359.497, z: -57.5 }, slotDistance: 60,
+    orientation: 'Y', direction: 'Positive', keepoutPadding: 60, rackHolding: 'Cup',
+    zSafe: -5, clampAuxOutput: 0, tlsMode: 'always',
+    toolsetter: { x: 74.492, y: -736.999 }, manualTool: { x: 600, y: -400 },
+    machineLimits: LIMITS,
+    ...extra,
+  });
+  const text = (r) => (Array.isArray(r) ? r.map((c) => (typeof c === 'string' ? c : (c && c.command) || '')) : [String(r)])
+    .join('\n').split('\n').map((l) => l.trim()).filter(Boolean);
+  const moves = (ls) => ls.filter((l) => /G53/.test(l) && !l.startsWith('(')).map((l) => ({
+    l, x: /X(-?[\d.]+)/.exec(l), y: /Y(-?[\d.]+)/.exec(l),
+  }));
+  const offBed = (ls, lim = LIMITS) => moves(ls).filter(({ x, y }) =>
+    (x && (Number(x[1]) < lim.minX - 0.001 || Number(x[1]) > lim.maxX + 0.001))
+    || (y && (Number(y[1]) < lim.minY - 0.001 || Number(y[1]) > lim.maxY + 0.001))).map((m) => m.l);
+  const ABOVE_SLOT = { x: 37.498, y: -359.497 };
+
+  test('the reported change: from above the slot, nothing goes to a negative X', () => {
+    const ls = text(buildToolChangeProgram(cfg(), 1, 2, { x: 0, y: 0, z: 0 }, 0, ABOVE_SLOT));
+    assert.deepEqual(offBed(ls), []);
+    const loaded = text(buildToolChangeProgram(cfg(), 0, 2, { x: 0, y: 0, z: 0 }, 0, ABOVE_SLOT));
+    assert.deepEqual(offBed(loaded), []);
+    // It goes round the side the bed is on: the box's high-X edge.
+    assert.ok(loaded.includes('G53 G0 X97.498 Y-359.497'));
+  });
+
+  test('the reported standalone measurement stays on the bed too', () => {
+    const ls = text(createToolLengthSetProgram(cfg(), { x: 0, y: 0, z: 0 }, { originMPos: ABOVE_SLOT }));
+    assert.deepEqual(offBed(ls), []);
+  });
+
+  test('every change, from anywhere on the bed, stays inside the travel', () => {
+    const starts = [ABOVE_SLOT, { x: 0, y: 0 }, { x: 5, y: -359.497 }, { x: 74.492, y: -736.999 }, { x: 600, y: -300 }, { x: 60, y: -100 }, { x: 1200, y: -800 }];
+    for (const rackHolding of ['Cup']) for (const tlsMode of ['always', 'library']) for (const origin of starts) {
+      for (const [from, to] of [[0, 1], [0, 2], [1, 2], [2, 1], [1, 0], [2, 0], [0, 7], [7, 1], [1, 7]]) {
+        const ls = text(buildToolChangeProgram(cfg({ rackHolding, tlsMode }), from, to, { x: 0, y: 0, z: 0 }, tlsMode === 'library' ? -40 : 0, origin));
+        assert.deepEqual(offBed(ls), [], `${rackHolding}/${tlsMode} ${from}->${to} from ${origin.x},${origin.y}`);
+      }
+    }
+  });
+
+  test('the same rack on the far side of the bed uses the other edge', () => {
+    // Mirror: slot 37.5 mm from the X max limit; the high-X edge is off the bed.
+    // (slideDirection Positive makes the high-X edge the fallback, as low-X is for the reported rack.)
+    const s = cfg({ slot1: { x: 1176, y: -359.497, z: -57.5 }, toolsetter: { x: 1140, y: -736.999 }, slideDirection: 'Positive' });
+    assert.ok(offBed(text(buildToolChangeProgram({ ...s, machineLimits: null }, 0, 1, { x: 0, y: 0, z: 0 }, 0, { x: 1176, y: -359.497 }))).length > 0,
+      'this setup does leave the bed when the travel is unknown');
+    for (const origin of [{ x: 1176, y: -359.497 }, { x: 600, y: -300 }]) {
+      for (const [from, to] of [[0, 1], [1, 2], [2, 0]]) {
+        assert.deepEqual(offBed(text(buildToolChangeProgram(s, from, to, { x: 0, y: 0, z: 0 }, 0, origin))), [], `${from}->${to}`);
+      }
+    }
+  });
+
+  test('settings saved before the travel was stored route as they always did', () => {
+    const old = text(buildToolChangeProgram(cfg({ machineLimits: undefined }), 0, 2, { x: 0, y: 0, z: 0 }, 0, ABOVE_SLOT));
+    assert.ok(old.includes('G53 G0 X-22.502 Y-359.497'), 'unchanged without limits');
+    assert.equal(buildInitialConfig({}).machineLimits, null);
+    assert.equal(buildInitialConfig({ machineLimits: { minX: 0, maxX: 0, minY: 0, maxY: 1 } }).machineLimits, null, 'nonsense limits are dropped');
+  });
+
+  test('a rack with room on both sides is routed exactly as before', () => {
+    const roomy = { slot1: { x: 400, y: -359.497, z: -57.5 }, toolsetter: { x: 430, y: -736.999 } };
+    for (const origin of [{ x: 400, y: -359.497 }, { x: 0, y: 0 }, { x: 900, y: -300 }]) {
+      for (const [from, to] of [[0, 1], [1, 2], [2, 0]]) {
+        const withLimits = text(buildToolChangeProgram(cfg(roomy), from, to, { x: 0, y: 0, z: 0 }, 0, origin));
+        const without = text(buildToolChangeProgram(cfg({ ...roomy, machineLimits: undefined }), from, to, { x: 0, y: 0, z: 0 }, 0, origin));
+        assert.deepEqual(withLimits, without, `${from}->${to} from ${origin.x},${origin.y}`);
+      }
+    }
+  });
+
+  // An update must protect without the settings being saved again: the
+  // travel is read from the controller at every command, and its direction
+  // from where the rack, the tool setter and the spindle are.
+  describe('with settings never saved since the update', () => {
+    const run = (firmware, tool, command, overrides = {}, mpos = ABOVE_SLOT) => {
+      const settings = cfg({ machineLimits: undefined, ...overrides });
+      const before = globalThis.pluginContext;
+      globalThis.pluginContext = { getFirmwareSetting: (k) => (k in firmware ? firmware[k] : null) };
+      try {
+        const commands = [{ command, isOriginal: true }];
+        onBeforeCommand(commands, { machineState: { tool, mpos }, tools: [] }, settings);
+        return { ls: text(commands), limits: settings.machineLimits };
+      } finally { globalThis.pluginContext = before; }
+    };
+    const FW = { 130: 1213.499, 131: 810.531 };
+
+    test('the reported M6 stays on the bed', () => {
+      const { ls, limits } = run(FW, 1, 'M6 T2');
+      assert.deepEqual(limits, LIMITS);
+      assert.ok(ls.length > 20, 'the tool change was expanded');
+      assert.deepEqual(offBed(ls), []);
+    });
+
+    test('a machine that runs in negative coordinates is read the other way round', () => {
+      const neg = { slot1: { x: -37.498, y: -359.497, z: -57.5 }, toolsetter: { x: -74.492, y: -736.999 } };
+      const { ls, limits } = run(FW, 1, 'M6 T2', neg, { x: -37.498, y: -359.497 });
+      assert.deepEqual(limits, { minX: -1213.499, maxX: 0, minY: -810.531, maxY: 0 });
+      assert.deepEqual(offBed(ls, limits), []);
+    });
+
+    test('an axis whose direction cannot be told is left unlimited', () => {
+      const { limits } = run(FW, 1, 'M6 T2', { toolsetter: { x: -74.492, y: -736.999 } });
+      assert.equal(limits.minX, -Infinity);
+      assert.equal(limits.maxX, Infinity);
+      assert.equal(limits.minY, -810.531);
+    });
+
+    test('no travel from the controller: the saved limits are kept', () => {
+      const { limits } = run({}, 1, 'M6 T2', { machineLimits: LIMITS });
+      assert.deepEqual(limits, LIMITS);
+      assert.equal(run({}, 1, 'M6 T2').limits, null);
+    });
+  });
+
+  test('an end of the rack that is off the bed is not used as the corner', () => {
+    // Rack along Y with its low-Y end 20 mm from the Y limit: the corner
+    // detour must go round the other end.
+    const s = cfg({ slot1: { x: 400, y: -790, z: -57.5 }, direction: 'Positive', slots: 3, rackHolding: 'Fork', slideDirection: 'Negative' });
+    // Both points sit near the low-Y end, so that end is the shorter way round.
+    const from = { x: 200, y: -800 }, to = { x: 520, y: -800 };
+    const unknown = routePoint(from, to, { ...s, machineLimits: null }, {});
+    assert.ok(unknown.some((p) => p.y < LIMITS.minY), 'the shorter corner is the one off the bed');
+    const way = routePoint(from, to, s, {});
+    assert.ok(way.length > 1, 'a detour is needed');
+    for (const p of way) assert.ok(p.y >= LIMITS.minY - 0.001, `corner at Y${p.y} is off the bed`);
+  });
+});
+
+
+// === Publishing from the settings without a Save ===
+//
+// The keepout zone and the Wireless I/O roles used to be sent by the settings
+// page when Save was pressed, so a plugin update that changed them did
+// nothing until the user opened the page and saved. ncSender now calls
+// onSettingsApplied at startup, after an update, on Save and on connect.
+describe('onSettingsApplied publishes what the settings page used to', () => {
+  const LIMITS = { minX: 0, maxX: 1213.499, minY: -810.531, maxY: 0 };
+  // The reported rack: two cups 37.5 mm from the left limit.
+  const cfg = (extra = {}) => buildInitialConfig({
+    slots: 2, slot1: { x: 37.498, y: -359.497, z: -57.5 }, slotDistance: 60,
+    orientation: 'Y', direction: 'Positive', keepoutPadding: 60, rackHolding: 'Cup',
+    clampAuxOutput: 0, ...extra,
+  });
+  const host = (overrides = {}) => {
+    const calls = { zones: [], sent: [] };
+    const ctx = {
+      getMachineLimits: () => LIMITS,
+      setKeepoutZones: (z) => { calls.zones.push(z); return true; },
+      dongle: { getDevices: () => [], send: (device, line) => calls.sent.push(`${device} ${line}`) },
+      ...overrides,
+    };
+    return { ctx, calls };
+  };
+  const run = (settings, ctx) => {
+    const before = globalThis.pluginContext;
+    globalThis.pluginContext = ctx;
+    try { onSettingsApplied(settings, { reason: 'load' }); } finally { globalThis.pluginContext = before; }
+  };
+
+  test('the rack zone is published, cut off at the machine travel', () => {
+    const { ctx, calls } = host();
+    run(cfg(), ctx);
+    // The same rectangle the settings page sent for this rack (from the user's log).
+    assert.deepEqual(calls.zones, [[{ name: 'ATC Zone', minX: 0, minY: -419.497, maxX: 97.498, maxY: -239.497 }]]);
+  });
+
+  test('a custom layout publishes the box around its own slots', () => {
+    const { ctx, calls } = host();
+    run(cfg({ layoutMode: 'custom', slotCoords: [{ n: 1, x: 300, y: -100 }, { n: 2, x: 420, y: -160 }] }), ctx);
+    assert.deepEqual(calls.zones[0][0], { name: 'ATC Zone', minX: 240, minY: -220, maxX: 480, maxY: -40 });
+  });
+
+  test('nothing is published while the travel is unknown, unless the page saved it', () => {
+    const unknown = host({ getMachineLimits: () => null });
+    run(cfg(), unknown.ctx);
+    assert.deepEqual(unknown.calls.zones, [], 'an unclipped box would flip the saved zone at every start');
+
+    const saved = host({ getMachineLimits: () => null });
+    run(cfg({ machineLimits: LIMITS }), saved.ctx);
+    assert.equal(saved.calls.zones.length, 1);
+    assert.equal(saved.calls.zones[0][0].minX, 0);
+  });
+
+  test('a zone wholly off the bed is not published', () => {
+    assert.equal(keepoutZoneToPublish(cfg({ slot1: { x: -500, y: -359.497, z: -57.5 } }), LIMITS), null);
+    assert.equal(keepoutZoneToPublish(cfg(), null), null);
+  });
+
+  test('Community (no keepout) and an older app are left alone', () => {
+    const { ctx, calls } = host({ setKeepoutZones: undefined });
+    assert.doesNotThrow(() => run(cfg(), ctx));
+    assert.deepEqual(calls.zones, []);
+    assert.doesNotThrow(() => run(cfg(), {}));
+    assert.doesNotThrow(() => run(cfg(), undefined));
+  });
+
+  test('the Wireless I/O gets its output roles when it is connected', () => {
+    const s = cfg({ clampAuxOutput: 'bridge:0', waterPumpOutput: 'bridge:3', waterPumpIdleSec: 300, rackCoverOutput: 'bridge:2' });
+    assert.deepEqual(bridgeRoleLines(s), ['pumpidle 300', 'role 0 drawbar', 'role 1 none', 'role 2 none', 'role 3 pump']);
+
+    const on = host({ dongle: { getDevices: () => [{ name: 'xio', connected: true }], send: (d, l) => on.calls.sent.push(`${d} ${l}`) } });
+    run(s, on.ctx);
+    assert.deepEqual(on.calls.sent, ['xio pumpidle 300', 'xio role 0 drawbar', 'xio role 1 none', 'xio role 2 none', 'xio role 3 pump']);
+
+    const off = host({ dongle: { getDevices: () => [{ name: 'xio', connected: false }], send: (d, l) => off.calls.sent.push(l) } });
+    run(s, off.ctx);
+    assert.deepEqual(off.calls.sent, [], 'nothing is sent to a bridge that is not there');
+  });
+
+  test('running it again publishes the same thing', () => {
+    const { ctx, calls } = host();
+    run(cfg(), ctx); run(cfg(), ctx);
+    assert.deepEqual(calls.zones[0], calls.zones[1]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// This fork's moving tool rack and upstream's Rack Slider / Cover drive the
+// same rack, so only one may. With the moving rack on, the slider's output is
+// ignored (the settings page also refuses to save both). The moving rack is
+// the one for a tool setter on the rack: it stays out for $TLS and Measure.
+// ---------------------------------------------------------------------------
+describe('moving tool rack and Rack Slider / Cover: only one drives the rack', () => {
+  const BASE = {
+    slots: 3, slot1: { x: -115, y: 40, z: -100 }, slotDistance: 80, zSafe: 0, rackHolding: 'Cup',
+    clampAuxOutput: 2, toolsetter: { x: 300, y: -200 }, manualTool: { x: 321, y: -966 }, tlsMode: 'always',
+  };
+  const ORIGIN = { x: 60, y: 120 };
+  const program = (s, from, to) => buildToolChangeProgram(buildInitialConfig(s), from, to, { x: 0, y: 0 }, 0, ORIGIN).join('\n');
+  const expand = (command, s) => {
+    const commands = [{ command, isOriginal: true }];
+    onBeforeCommand(commands, { machineState: { tool: 1, mpos: ORIGIN }, tools: [] }, buildInitialConfig(s));
+    return commands.map((c) => c.command).join('\n');
+  };
+  const MINE = { toolRackEnabled: true, toolRackAuxOutput: 3 };
+  const COVER = { rackCoverOutput: 4, rackCoverMode: 'change', rackCoverSec: 2 };
+
+  test('both set up: the slider output is ignored and only the moving rack is driven', () => {
+    const s = buildInitialConfig({ ...BASE, ...MINE, ...COVER });
+    assert.equal(s.rackCoverOutput, -1);
+    const p = program({ ...BASE, ...MINE, ...COVER }, 1, 2);
+    assert.ok(p.includes('M64 P3') && p.includes('M65 P3'), 'the moving rack extends and retracts');
+    assert.ok(!p.includes('M64 P4') && !p.includes('M65 P4') && !p.includes('(Open the rack)'), 'the slider never switches');
+  });
+
+  test('moving rack switched off: the slider works as upstream made it', () => {
+    const s = buildInitialConfig({ ...BASE, ...COVER, toolRackEnabled: false, toolRackAuxOutput: 3 });
+    assert.equal(s.rackCoverOutput, 4);
+    const p = program({ ...BASE, ...COVER, toolRackEnabled: false, toolRackAuxOutput: 3 }, 1, 2);
+    assert.ok(p.includes('(Open the rack)') && p.includes('M64 P4'));
+    assert.ok(!p.includes('M64 P3'));
+  });
+
+  test('a tool setter on the rack: the moving rack is out for $TLS and Measure, the slider is not', () => {
+    assert.ok(expand('$TLS', { ...BASE, ...MINE }).includes('M64 P3'));
+    assert.ok(expand('$MEASURE_TLO T1', { ...BASE, ...MINE }).includes('M64 P3'));
+    assert.ok(!expand('$TLS', { ...BASE, ...COVER }).includes('M64 P4'), 'why the slider is not the one for a tool setter on the rack');
   });
 });
